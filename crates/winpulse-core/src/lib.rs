@@ -1,5 +1,6 @@
 //! Shared WinPulse contracts and read-only Windows activation inspection.
 
+pub mod change_control;
 pub mod telemetry;
 
 pub use telemetry::TelemetrySnapshot;

@@ -58,30 +58,49 @@
       <header class="topbar">
         <div class="topbar-context">
           <span class="breadcrumb">WINPULSE <span>/</span> SYSTEM TOOLS</span>
-          <span class="live-indicator"><i></i> LIVE TELEMETRY</span>
+          <div class="topbar-actions">
+            <span class="live-indicator"><i></i> LIVE TELEMETRY</span>
+            <button class="button button-secondary command-open" id="command-open" type="button" aria-haspopup="dialog" aria-controls="command-overlay">
+              <span>⌕ Search tabs &amp; actions</span><kbd>Ctrl K</kbd>
+            </button>
+          </div>
         </div>
         <div class="appearance-controls" aria-label="Appearance controls">
           <label class="control-group">
-            <span>Theme</span>
-            <select id="theme-select" aria-label="Theme">
+            <span>Theme preset</span>
+            <select id="theme-select" aria-label="Theme preset">
               <option value="dark">Dark</option>
               <option value="nordic">Nordic light</option>
             </select>
           </label>
           <label class="control-group accent-control">
-            <span>Accent</span>
+            <span>Accent preset</span>
             <select id="accent-select" aria-label="Accent color">
               <option value="mint">Mint</option>
               <option value="blue">Blue</option>
               <option value="violet">Violet</option>
               <option value="amber">Amber</option>
+              <option value="custom">Custom</option>
             </select>
+          </label>
+          <label class="control-group color-control">
+            <span>Custom accent</span>
+            <input id="custom-accent" type="color" value="#83d7bc" aria-label="Custom accent color" disabled>
+          </label>
+          <label class="control-group radius-control">
+            <span>Card radius <output id="radius-value">16px</output></span>
+            <input id="radius-range" type="range" min="8" max="28" step="1" value="16" aria-label="Card corner radius">
           </label>
           <label class="density-control" title="Compact density">
             <input type="checkbox" id="density-toggle">
             <span class="density-switch"></span>
             <span>Compact</span>
           </label>
+          <div class="theme-tools" aria-label="Theme JSON tools">
+            <button class="button button-secondary" id="theme-export" type="button">Export JSON</button>
+            <button class="button button-secondary" id="theme-import" type="button">Import JSON</button>
+            <input id="theme-import-file" type="file" accept="application/json,.json" hidden>
+          </div>
         </div>
       </header>
 
@@ -103,6 +122,18 @@
         <div class="status-left"><span class="status-led" id="footer-status-led"></span><span id="footer-status">Connecting to WinPulse core…</span></div>
         <div class="status-right"><span>PROFILE <strong>STOCK</strong></span><span class="status-separator"></span><span>WINPULSE <strong>0.1.0</strong></span></div>
       </footer>
+    </section>
+  </div>
+  <div class="command-overlay" id="command-overlay" hidden>
+    <section class="command-dialog" role="dialog" aria-modal="true" aria-labelledby="command-title">
+      <div class="command-search-row">
+        <span class="command-search-icon" aria-hidden="true">⌕</span>
+        <label class="visually-hidden" id="command-title" for="command-search">Search WinPulse tabs and actions</label>
+        <input id="command-search" type="search" placeholder="Search tabs and actions…" autocomplete="off" spellcheck="false">
+        <kbd>ESC</kbd>
+      </div>
+      <div class="command-results" id="command-results" role="listbox" aria-label="Matching tabs and actions"></div>
+      <div class="command-footer"><span>Navigate with ↑ ↓ · Run with Enter</span><span>WinPulse command palette</span></div>
     </section>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
