@@ -1217,7 +1217,7 @@ mod tests {
             other => panic!("expected execution error with compensation diagnostics, got {other}"),
         }
         assert!(rollback_called, "a successful mutation must be compensated");
-        assert!(audit.bytes.ends_with(b"\\n") == false, "the failed write leaves an incomplete tail");
+        assert!(!audit.bytes.ends_with(b"\\n"), "the failed write leaves an incomplete tail");
     }
 
     #[test]
