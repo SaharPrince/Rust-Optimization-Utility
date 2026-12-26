@@ -14,6 +14,14 @@ const state = {
     customAccent: "#83d7bc",
     radius: 16
   },
+  changeControlPlan: null,
+  changeControlSnapshot: null,
+  changeControlError: null,
+  changeControlMalformedEntry: false,
+  changeControlPlanError: null,
+  changeControlPlanMalformed: false,
+  changeControlLoading: false,
+  changeControlPollActive: false,
   commandSelection: 0,
   commandResults: []
 };
@@ -55,12 +63,12 @@ const pageMeta = {
   }
 };
 
-const invoke = async function (command) {
+const invoke = async function (command, args) {
   const tauriInvoke = window.__TAURI__?.core?.invoke;
   if (typeof tauriInvoke !== "function") {
     throw new Error("The Tauri API is unavailable. Check app.withGlobalTauri.");
   }
-  return tauriInvoke(command);
+  return tauriInvoke(command, args ?? {});
 };
 
 const escapeHtml = function (value) {
@@ -172,6 +180,98 @@ const renderDashboard = function () {
       : infoBanner("<strong>Read-only by design.</strong> This shell gathers telemetry and inspects activation state; it does not modify Windows settings or registry values."));
 };
 
+const renderChangeControlPanel = function () {
+  const snapshot = state.changeControlSnapshot;
+  const diff = snapshot && snapshot.diff;
+  const audit = snapshot && Array.isArray(snapshot.recentAudit) ? snapshot.recentAudit : [];
+  const diffEntries = diff && Array.isArray(diff.entries) ? diff.entries : [];
+
+  const planStatus = state.changeControlPlan
+    ? '<div class="change-plan-status"><strong>Loaded Stock plan</strong><span>' +
+      escapeHtml(state.changeControlPlan.id) + ' · ' +
+      state.changeControlPlan.changes.length + ' planned change(s)</span></div>'
+    : '<div class="empty-state"><strong>No pre-apply plan loaded</strong>Import a real ChangePlan JSON file created from a Stock pre-apply snapshot. WinPulse does not fabricate before-values or preview data.</div>';
+
+  const planMalformedBanner = state.changeControlPlanMalformed
+    ? '<div class="change-alert change-alert-malformed" role="alert"><strong>Malformed plan entry.</strong><p>' +
+      escapeHtml(state.changeControlPlanError || "The selected file is not a valid WinPulse ChangePlan.") +
+      '</p></div>'
+    : "";
+
+  const malformedBanner = state.changeControlMalformedEntry
+    ? '<div class="change-alert change-alert-malformed" role="alert"><strong>Malformed JSONL audit entry detected.</strong><p>The backend rejected a complete audit record. No partial or guessed audit history is displayed; repair or preserve the journal before relying on it.</p></div>'
+    : "";
+
+  const errorBanner = state.changeControlError
+    ? '<div class="change-alert change-alert-error" role="alert"><strong>Change-control inspection failed.</strong><p>' +
+      escapeHtml(state.changeControlError) +
+      '</p><button class="button button-secondary" id="change-control-retry" type="button">Retry</button></div>'
+    : "";
+
+  const diffRows = diffEntries.length
+    ? diffEntries.map(function (entry) {
+        const before = entry.before === null || entry.before === undefined ? "(absent)" : String(entry.before);
+        const after = entry.after === null || entry.after === undefined ? "(absent)" : String(entry.after);
+        return '<tr><td><code>' + escapeHtml(entry.target) + '</code></td>' +
+          '<td><span class="pill">' + escapeHtml(entry.operation) + '</span></td>' +
+          '<td><code>' + escapeHtml(before) + '</code></td>' +
+          '<td><code>' + escapeHtml(after) + '</code></td>' +
+          '<td>' + escapeHtml(entry.rationale) + '</td></tr>';
+      }).join("")
+    : '<tr><td class="change-table-empty" colspan="5">No diff entries were returned for this plan.</td></tr>';
+
+  const auditRows = audit.length
+    ? audit.slice().reverse().map(function (entry) {
+        const timestamp = Number(entry.timestampUnixMs);
+        const when = Number.isFinite(timestamp) && timestamp > 0
+          ? new Date(timestamp).toLocaleString()
+          : "Unknown timestamp";
+        return '<li class="change-journal-item"><div class="change-journal-top"><strong>' +
+          escapeHtml(entry.kind || "unknown event") + '</strong><time>' + escapeHtml(when) +
+          '</time></div><code>' + escapeHtml(entry.planId || "Unknown plan") + '</code>' +
+          (entry.message ? '<p>' + escapeHtml(entry.message) + '</p>' : '') +
+          (entry.change && entry.change.target
+            ? '<small>Target: ' + escapeHtml(entry.change.target) + '</small>'
+            : '') +
+          (entry.rollbackEntry && entry.rollbackEntry.target
+            ? '<small>Rollback: ' + escapeHtml(entry.rollbackEntry.target) + '</small>'
+            : '') +
+          '</li>';
+      }).join("")
+    : '<li class="empty-state"><strong>No audit entries</strong>The backend returned an empty JSONL history. No transaction history is inferred.</li>';
+
+  const diffSummary = diff
+    ? '<div class="change-plan-status"><strong>Dry-run diff · ' + escapeHtml(diff.profile) +
+      '</strong><span>Plan ' + escapeHtml(diff.planId) + ' · Generated ' +
+      escapeHtml(new Date(Number(diff.generatedAtUnixMs)).toLocaleString()) + '</span></div>'
+    : "";
+
+  return '<section class="card change-control-panel">' +
+    '<div class="card-header change-control-header"><div><h2 class="section-title">Change preview &amp; rollback journal</h2>' +
+      '<p class="section-subtitle">Read-only preview from the guarded core executor. No changes are applied from this view.</p></div>' +
+      '<div class="change-control-actions"><button class="button button-secondary" id="change-plan-import" type="button">Import plan JSON</button>' +
+      '<button class="button button-secondary" id="change-control-refresh" type="button"' +
+      (state.changeControlLoading || !state.changeControlPlan ? ' disabled' : '') + '>↻ Refresh</button></div></div>' +
+    '<input id="change-plan-file" type="file" accept="application/json,.json" hidden>' +
+    planStatus + planMalformedBanner + malformedBanner + errorBanner +
+    (state.changeControlLoading ? '<div class="change-loading" role="status">Validating the plan and reading the recent audit journal…</div>' : '') +
+    '<div class="change-preview-layout">' +
+      '<section class="change-subpanel"><div class="change-subpanel-heading"><h3>Dry-run diff</h3>' +
+        '<span class="pill">No writes</span></div>' + diffSummary +
+        (diff ? '<div class="table-wrap change-table-wrap"><table class="data-table change-table"><thead><tr><th>Target</th><th>Operation</th><th>Before</th><th>After</th><th>Rationale</th></tr></thead><tbody>' +
+          diffRows + '</tbody></table></div>'
+          : '<div class="empty-state"><strong>Preview unavailable</strong>Import a valid pre-apply ChangePlan to ask the core validator for its actual before/after diff.</div>') +
+      '</section>' +
+      '<section class="change-subpanel"><div class="change-subpanel-heading"><h3>Recent JSONL audit</h3>' +
+        '<span class="pill">' + audit.length + ' loaded</span></div>' +
+        (snapshot ? '<ol class="change-journal-list">' + auditRows + '</ol>'
+          : '<div class="empty-state"><strong>Audit not queried yet</strong>The recent journal is read together with a validated ChangePlan.</div>') +
+      '</section>' +
+    '</div>' +
+    '<p class="change-plan-footnote">Expected file: a serialized ChangePlan with a Stock profile, non-empty changes, and matching rollback entries captured before the plan timestamp. The core revalidates all safety rules, including IFEO and Winlogon denylists.</p>' +
+    '</section>';
+};
+
 const renderTweaks = function () {
   return '<div class="grid three-column">' +
     '<article class="card risk-card"><span class="pill success">Tier 1</span><h3>Tier1Safe</h3><p>Low-risk, reversible changes. Each operation still requires an explicit review and a recovery point.</p></article>' +
@@ -187,12 +287,113 @@ const renderTweaks = function () {
         '<div class="key-value"><span>Default install profile</span><code>InstallProfile::Stock</code></div>' +
       '</section>' +
       '<section class="card">' +
-        '<h2 class="section-title">Change journal</h2>' +
-        '<div class="empty-state"><strong>No WinPulse changes have been applied.</strong>The current backend exposes read-only inspection commands only. Apply and rollback operations are not registered, so no fictional transaction history is shown.</div>' +
+        '<h2 class="section-title">Mutation boundary</h2>' +
+        '<div class="health-row"><div><strong>Tier 1 adapter</strong><small>Per-user Explorer file-extension preference</small></div><span class="pill success">Reversible</span></div>' +
+        '<div class="health-row"><div><strong>Pre-apply snapshot</strong><small>Required before an adapter can execute</small></div><span class="pill warning">Mandatory</span></div>' +
+        '<div class="health-row"><div><strong>Tier 3 targets</strong><small>IFEO and Winlogon remain hard-blocked</small></div><span class="pill danger">Blocked</span></div>' +
       '</section>' +
     '</div>' +
-    infoBanner("<strong>Safety boundary.</strong> This screen documents the core risk contract. It does not offer switches that would appear to apply changes without a real transaction and rollback backend.");
+    renderChangeControlPanel() +
+    infoBanner("<strong>Safety boundary.</strong> This view only validates and displays a real plan and its journal. Applying or rolling back a change still requires the guarded core adapter and its pre-apply Stock snapshot.");
 };
+
+function isMalformedChangeControlError(message) {
+  return /(invalid JSONL audit record|invalid data|expected value at line|missing field|unknown variant|trailing characters|malformed snapshot response)/i.test(message);
+}
+
+function validateImportedChangePlan(candidate) {
+  const isObject = function (value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  };
+  if (!isObject(candidate)) throw new Error("The JSON root must be a ChangePlan object.");
+  if (typeof candidate.id !== "string" || !candidate.id.trim()) throw new Error("ChangePlan.id must be a non-empty string.");
+  if (candidate.profile !== "stock") throw new Error("ChangePlan.profile must be stock.");
+  if (!Number.isSafeInteger(candidate.createdAtUnixMs) || candidate.createdAtUnixMs <= 0) {
+    throw new Error("ChangePlan.createdAtUnixMs must be a positive integer timestamp.");
+  }
+  if (!Array.isArray(candidate.changes) || candidate.changes.length === 0) {
+    throw new Error("ChangePlan.changes must contain at least one planned change.");
+  }
+  if (!isObject(candidate.rollback) || candidate.rollback.profile !== "stock") {
+    throw new Error("ChangePlan.rollback must contain a Stock rollback snapshot.");
+  }
+  if (!Number.isSafeInteger(candidate.rollback.capturedAtUnixMs) ||
+      candidate.rollback.capturedAtUnixMs <= 0 ||
+      candidate.rollback.capturedAtUnixMs >= candidate.createdAtUnixMs) {
+    throw new Error("The Stock rollback snapshot must have a valid timestamp before the plan.");
+  }
+  if (!Array.isArray(candidate.rollback.entries) || candidate.rollback.entries.length === 0) {
+    throw new Error("The Stock rollback snapshot must include captured target values.");
+  }
+  candidate.changes.forEach(function (change, index) {
+    if (!isObject(change) || typeof change.target !== "string" || !change.target.trim() ||
+        typeof change.rationale !== "string" ||
+        !(change.before === null || typeof change.before === "string") ||
+        !(change.after === null || typeof change.after === "string")) {
+      throw new Error("ChangePlan.changes[" + index + "] is malformed.");
+    }
+  });
+  candidate.rollback.entries.forEach(function (entry, index) {
+    if (!isObject(entry) || typeof entry.target !== "string" || !entry.target.trim() ||
+        !(entry.value === null || typeof entry.value === "string")) {
+      throw new Error("ChangePlan.rollback.entries[" + index + "] is malformed.");
+    }
+  });
+  return candidate;
+}
+
+async function importChangePlanFile(file) {
+  if (!file) return;
+  state.changeControlPlanError = null;
+  state.changeControlPlanMalformed = false;
+  state.changeControlError = null;
+  state.changeControlMalformedEntry = false;
+  try {
+    const parsed = JSON.parse(await file.text());
+    state.changeControlPlan = validateImportedChangePlan(parsed);
+    state.changeControlSnapshot = null;
+    renderPage();
+    await refreshChangeControl();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    state.changeControlPlanError = message;
+    state.changeControlPlanMalformed = true;
+    state.changeControlSnapshot = null;
+    if (state.page === "tweaks") renderPage();
+  }
+}
+
+async function refreshChangeControl() {
+  if (!state.changeControlPlan || state.changeControlPollActive) return;
+  state.changeControlPollActive = true;
+  state.changeControlLoading = true;
+  state.changeControlError = null;
+  state.changeControlMalformedEntry = false;
+  if (state.page === "tweaks") renderPage();
+
+  try {
+    const result = await invoke("get_change_control_snapshot", {
+      plan: state.changeControlPlan,
+      recentLimit: 20
+    });
+    if (!result || !result.diff || !Array.isArray(result.diff.entries) ||
+        !Array.isArray(result.recentAudit)) {
+      throw new Error("The change-control command returned a malformed snapshot response.");
+    }
+    state.changeControlSnapshot = result;
+    state.changeControlError = null;
+    state.changeControlMalformedEntry = false;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    state.changeControlError = message;
+    state.changeControlMalformedEntry = isMalformedChangeControlError(message);
+    state.changeControlSnapshot = null;
+  } finally {
+    state.changeControlLoading = false;
+    state.changeControlPollActive = false;
+    if (state.page === "tweaks") renderPage();
+  }
+}
 
 const renderActivationValues = function () {
   const activation = state.activation;
@@ -451,6 +652,25 @@ function bindPageControls() {
   const telemetryRetryButton = document.getElementById("telemetry-retry");
   if (telemetryRetryButton) telemetryRetryButton.addEventListener("click", refreshTelemetry);
 
+  const changePlanImportButton = document.getElementById("change-plan-import");
+  const changePlanFile = document.getElementById("change-plan-file");
+  const changeControlRefreshButton = document.getElementById("change-control-refresh");
+  const changeControlRetryButton = document.getElementById("change-control-retry");
+  if (changePlanImportButton && changePlanFile) {
+    changePlanImportButton.addEventListener("click", function () { changePlanFile.click(); });
+    changePlanFile.addEventListener("change", function (event) {
+      const file = event.target.files && event.target.files[0];
+      importChangePlanFile(file);
+      event.target.value = "";
+    });
+  }
+  if (changeControlRefreshButton) {
+    changeControlRefreshButton.addEventListener("click", refreshChangeControl);
+  }
+  if (changeControlRetryButton) {
+    changeControlRetryButton.addEventListener("click", refreshChangeControl);
+  }
+
   const listButton = document.getElementById("winget-list");
   const uninstallButton = document.getElementById("winget-uninstall");
   const copyButton = document.getElementById("copy-command");
@@ -503,6 +723,7 @@ function changePage(page) {
   renderPage();
   if (page === "startup") refreshActivation();
   else stopActivationPolling();
+  if (page === "tweaks" && state.changeControlPlan) refreshChangeControl();
 }
 
 function normalizePreferences(candidate) {
@@ -710,6 +931,7 @@ function bindShellControls() {
   document.getElementById("refresh-now").addEventListener("click", function () {
     refreshTelemetry();
     if (state.page === "startup") refreshActivation();
+    if (state.page === "tweaks" && state.changeControlPlan) refreshChangeControl();
   });
   document.getElementById("theme-select").addEventListener("change", function (event) {
     state.preferences.theme = event.target.value;

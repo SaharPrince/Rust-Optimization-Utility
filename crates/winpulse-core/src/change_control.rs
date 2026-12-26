@@ -6,7 +6,7 @@
 //! order if a later step fails. Each mutation callback must be atomic: Err
 //! means that the individual change was not applied.
 
-use crate::{is_tier3_blocked, InstallProfile};
+use crate::{is_tier3_blocked, InstallProfile, RiskTier, ShellActivationSnapshot, SystemSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -123,10 +123,34 @@ pub struct ExecutionReport {
     pub applied_targets: Vec<String>,
 }
 
+/// Coherent, pre-mutation state required by the Tier 1 adapter. The system
+/// snapshot contract, read-only shell activation snapshot and exact rollback
+/// values must all predate the requested operation and use the Stock profile.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tier1PreApplySnapshot {
+    pub system: SystemSnapshot,
+    pub shell_activation: ShellActivationSnapshot,
+    pub rollback: StockRollbackSnapshot,
+}
+
+/// The one Tier 1 operation currently supported by the core adapter.
+pub const TIER1_SHOW_FILE_EXTENSIONS_RISK: RiskTier = RiskTier::Tier1Safe;
+pub const TIER1_SHOW_FILE_EXTENSIONS_TARGET: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\HideFileExt";
+#[cfg(target_os = "windows")]
+const TIER1_EXPLORER_ADVANCED_KEY: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+
 /// Errors raised before, during, or while recovering a guarded change plan.
 #[derive(Debug)]
 pub enum ChangeControlError {
     EmptyPlan,
+    MissingPreApplySnapshot,
+    UnsupportedSnapshotSchema { version: u32 },
+    PreApplySnapshotNotPrior,
+    UnsupportedPlatform,
+    InvalidTier1SnapshotValue { value: String },
     UnsupportedProfile { profile: InstallProfile },
     RollbackSnapshotNotPrior,
     Tier3Blocked { target: String },
@@ -151,6 +175,11 @@ impl std::fmt::Display for ChangeControlError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::EmptyPlan => write!(formatter, "change plan contains no entries"),
+            Self::MissingPreApplySnapshot => write!(formatter, "Tier 1 mutation requires a complete pre-apply snapshot"),
+            Self::UnsupportedSnapshotSchema { version } => write!(formatter, "unsupported pre-apply snapshot schema version: {version}"),
+            Self::PreApplySnapshotNotPrior => write!(formatter, "system, shell activation and rollback snapshots must predate the change plan"),
+            Self::UnsupportedPlatform => write!(formatter, "the Tier 1 Explorer preference adapter is available only on Windows"),
+            Self::InvalidTier1SnapshotValue { value } => write!(formatter, "pre-apply HideFileExt value is not a supported REG_DWORD: {value}"),
             Self::UnsupportedProfile { profile } => {
                 write!(formatter, "mutations require the Stock profile, got {profile:?}")
             }
@@ -280,6 +309,156 @@ pub fn read_recent_audit_entries(
     }
 
     Ok(recent.into_iter().collect())
+}
+
+/// Adapter for the one supported Tier 1 reversible user preference.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tier1ActionAdapter;
+
+impl Tier1ActionAdapter {
+    /// Build a plan using only the exact value recorded in the supplied snapshot.
+    pub fn build_show_file_extensions_plan(
+        pre_apply: Option<&Tier1PreApplySnapshot>,
+        created_at_unix_ms: u64,
+    ) -> Result<ChangePlan, ChangeControlError> {
+        let snapshot = pre_apply.ok_or(ChangeControlError::MissingPreApplySnapshot)?;
+        if snapshot.system.profile != InstallProfile::Stock {
+            return Err(ChangeControlError::UnsupportedProfile { profile: snapshot.system.profile });
+        }
+        if snapshot.rollback.profile != InstallProfile::Stock {
+            return Err(ChangeControlError::UnsupportedProfile { profile: snapshot.rollback.profile });
+        }
+        if snapshot.system.contract.schema_version != 1 {
+            return Err(ChangeControlError::UnsupportedSnapshotSchema {
+                version: snapshot.system.contract.schema_version,
+            });
+        }
+        if !snapshot.shell_activation.is_windows {
+            return Err(ChangeControlError::UnsupportedPlatform);
+        }
+
+        let captured_at = [
+            snapshot.system.contract.captured_at_unix_ms,
+            snapshot.shell_activation.captured_at_unix_ms,
+            snapshot.rollback.captured_at_unix_ms,
+        ];
+        if created_at_unix_ms == 0 || captured_at.iter().any(|timestamp| {
+            *timestamp == 0 || *timestamp >= created_at_unix_ms
+        }) {
+            return Err(ChangeControlError::PreApplySnapshotNotPrior);
+        }
+
+        let target = TIER1_SHOW_FILE_EXTENSIONS_TARGET;
+        if is_tier3_blocked(target) {
+            return Err(ChangeControlError::Tier3Blocked { target: target.to_owned() });
+        }
+        let before = find_rollback_entry(&snapshot.rollback, target)
+            .ok_or_else(|| ChangeControlError::MissingRollbackEntry { target: target.to_owned() })?
+            .value
+            .clone();
+        if let Some(value) = before.as_deref() {
+            if value != "0" && value != "1" {
+                return Err(ChangeControlError::InvalidTier1SnapshotValue { value: value.to_owned() });
+            }
+        }
+
+        Ok(ChangePlan {
+            id: format!("tier1-show-file-extensions-{created_at_unix_ms}"),
+            profile: InstallProfile::Stock,
+            created_at_unix_ms,
+            changes: vec![PlannedChange {
+                target: target.to_owned(),
+                before,
+                after: Some("0".to_owned()),
+                rationale: "Show known file extensions for the current Windows user".to_owned(),
+            }],
+            rollback: snapshot.rollback.clone(),
+        })
+    }
+
+    /// Apply the fixed HKCU preference using the guarded JSONL executor.
+    /// Missing snapshots, invalid contracts and blocked targets fail before
+    /// the first registry write; completed operations are restored in reverse.
+    pub fn execute_show_file_extensions<W: Write>(
+        pre_apply: Option<&Tier1PreApplySnapshot>,
+        created_at_unix_ms: u64,
+        audit: &mut W,
+    ) -> Result<ExecutionReport, ChangeControlError> {
+        let plan = Self::build_show_file_extensions_plan(pre_apply, created_at_unix_ms)?;
+        execute_with_rollback(
+            &plan,
+            audit,
+            apply_show_file_extensions,
+            rollback_show_file_extensions,
+        )
+    }
+}
+
+fn apply_show_file_extensions(change: &PlannedChange) -> Result<(), String> {
+    if normalize_target(&change.target) != normalize_target(TIER1_SHOW_FILE_EXTENSIONS_TARGET)
+        || change.after.as_deref() != Some("0")
+    {
+        return Err(format!("unsupported Tier 1 Explorer change: {}", change.target));
+    }
+    set_hide_file_extensions(Some("0"))
+}
+
+fn rollback_show_file_extensions(entry: &RollbackEntry) -> Result<(), String> {
+    if normalize_target(&entry.target) != normalize_target(TIER1_SHOW_FILE_EXTENSIONS_TARGET) {
+        return Err(format!("unsupported Tier 1 Explorer rollback target: {}", entry.target));
+    }
+    match entry.value.as_deref() {
+        None => set_hide_file_extensions(None),
+        Some("0") => set_hide_file_extensions(Some("0")),
+        Some("1") => set_hide_file_extensions(Some("1")),
+        Some(value) => Err(format!("unsupported saved HideFileExt value: {value}")),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_hide_file_extensions(value: Option<&str>) -> Result<(), String> {
+    use std::process::Command;
+
+    if let Some(value) = value {
+        if value != "0" && value != "1" {
+            return Err(format!("unsupported HideFileExt REG_DWORD value: {value}"));
+        }
+    }
+
+    let mut command = Command::new("reg.exe");
+    match value {
+        Some(value) => {
+            command.args([
+                "add",
+                TIER1_EXPLORER_ADVANCED_KEY,
+                "/v",
+                "HideFileExt",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                value,
+                "/f",
+            ]);
+        }
+        None => {
+            command.args(["delete", TIER1_EXPLORER_ADVANCED_KEY, "/v", "HideFileExt", "/f"]);
+        }
+    }
+    let output = command.output().map_err(|error| format!("could not start reg.exe: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "reg.exe failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_hide_file_extensions(_value: Option<&str>) -> Result<(), String> {
+    Err("the Explorer registry adapter requires a Windows host".to_owned())
 }
 
 impl ChangePlan {
@@ -495,6 +674,9 @@ fn validate_plan(plan: &ChangePlan) -> Result<(), ChangeControlError> {
 
     let mut rollback_targets = HashSet::with_capacity(plan.rollback.entries.len());
     for entry in &plan.rollback.entries {
+        if is_tier3_blocked(&entry.target) {
+            return Err(ChangeControlError::Tier3Blocked { target: entry.target.clone() });
+        }
         if !rollback_targets.insert(normalize_target(&entry.target)) {
             return Err(ChangeControlError::DuplicateRollbackTarget { target: entry.target.clone() });
         }
@@ -561,9 +743,36 @@ fn unix_time_ms() -> u64 {
 mod tests {
     use super::{
         execute_with_rollback, AuditEvent, AuditEventKind, ChangeControlError, ChangePlan,
-        DiffOperation, PlannedChange, RollbackEntry, StockRollbackSnapshot,
+        DiffOperation, PlannedChange, RollbackEntry, StockRollbackSnapshot, Tier1ActionAdapter,
+        Tier1PreApplySnapshot, TIER1_SHOW_FILE_EXTENSIONS_TARGET,
     };
-    use crate::InstallProfile;
+    use crate::{InstallProfile, ShellActivationSnapshot, SnapshotContract, SystemSnapshot};
+
+    fn sample_tier1_snapshot() -> Tier1PreApplySnapshot {
+        let mut system = SystemSnapshot::default();
+        system.contract = SnapshotContract {
+            schema_version: 1,
+            captured_at_unix_ms: 100,
+        };
+        Tier1PreApplySnapshot {
+            system,
+            shell_activation: ShellActivationSnapshot {
+                is_windows: true,
+                winlogon_shell: None,
+                winlogon_userinit: None,
+                ifeo_subkeys: Vec::new(),
+                captured_at_unix_ms: 100,
+            },
+            rollback: StockRollbackSnapshot {
+                profile: InstallProfile::Stock,
+                captured_at_unix_ms: 100,
+                entries: vec![RollbackEntry {
+                    target: TIER1_SHOW_FILE_EXTENSIONS_TARGET.to_owned(),
+                    value: Some("1".to_owned()),
+                }],
+            },
+        }
+    }
 
     fn sample_plan() -> ChangePlan {
         let target = r"HKCU\Software\Example\Setting".to_owned();
@@ -589,6 +798,54 @@ mod tests {
     }
 
     #[test]
+    fn tier1_adapter_requires_a_valid_pre_apply_snapshot() {
+        assert!(matches!(
+            Tier1ActionAdapter::build_show_file_extensions_plan(None, 200),
+            Err(ChangeControlError::MissingPreApplySnapshot)
+        ));
+
+        let mut bad_contract = sample_tier1_snapshot();
+        bad_contract.system.contract.schema_version = 0;
+        assert!(matches!(
+            Tier1ActionAdapter::build_show_file_extensions_plan(Some(&bad_contract), 200),
+            Err(ChangeControlError::UnsupportedSnapshotSchema { version: 0 })
+        ));
+
+        let future_snapshot = sample_tier1_snapshot();
+        assert!(matches!(
+            Tier1ActionAdapter::build_show_file_extensions_plan(Some(&future_snapshot), 100),
+            Err(ChangeControlError::PreApplySnapshotNotPrior)
+        ));
+
+        let mut non_windows_snapshot = sample_tier1_snapshot();
+        non_windows_snapshot.shell_activation.is_windows = false;
+        assert!(matches!(
+            Tier1ActionAdapter::build_show_file_extensions_plan(Some(&non_windows_snapshot), 200),
+            Err(ChangeControlError::UnsupportedPlatform)
+        ));
+    }
+
+    #[test]
+    fn tier1_adapter_builds_only_from_the_captured_stock_value() {
+        let snapshot = sample_tier1_snapshot();
+        let plan = Tier1ActionAdapter::build_show_file_extensions_plan(Some(&snapshot), 200)
+            .expect("valid Stock pre-apply snapshot");
+        assert_eq!(plan.profile, InstallProfile::Stock);
+        assert_eq!(plan.rollback.profile, InstallProfile::Stock);
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.changes[0].target, TIER1_SHOW_FILE_EXTENSIONS_TARGET);
+        assert_eq!(plan.changes[0].before.as_deref(), Some("1"));
+        assert_eq!(plan.changes[0].after.as_deref(), Some("0"));
+
+        let mut missing_value = sample_tier1_snapshot();
+        missing_value.rollback.entries.clear();
+        assert!(matches!(
+            Tier1ActionAdapter::build_show_file_extensions_plan(Some(&missing_value), 200),
+            Err(ChangeControlError::MissingRollbackEntry { .. })
+        ));
+    }
+
+    #[test]
     fn dry_run_returns_a_before_after_diff_without_mutating() {
         let diff = sample_plan().dry_run_diff().expect("valid dry-run");
         assert_eq!(diff.entries.len(), 1);
@@ -599,26 +856,31 @@ mod tests {
 
     #[test]
     fn tier_three_targets_are_rejected_before_mutation() {
-        let mut plan = sample_plan();
-        plan.changes[0].target =
-            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell".to_owned();
-        plan.rollback.entries[0].target = plan.changes[0].target.clone();
+        let blocked_targets = [
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell",
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sample.exe",
+        ];
+        for target in blocked_targets {
+            let mut plan = sample_plan();
+            plan.changes[0].target = target.to_owned();
+            plan.rollback.entries[0].target = plan.changes[0].target.clone();
 
-        let mut audit = Vec::new();
-        let mut called = false;
-        let result = execute_with_rollback(
-            &plan,
-            &mut audit,
-            |_| {
-                called = true;
-                Ok(())
-            },
-            |_| Ok(()),
-        );
+            let mut audit = Vec::new();
+            let mut called = false;
+            let result = execute_with_rollback(
+                &plan,
+                &mut audit,
+                |_| {
+                    called = true;
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
 
-        assert!(matches!(result, Err(ChangeControlError::Tier3Blocked { .. })));
-        assert!(!called);
-        assert!(audit.is_empty());
+            assert!(matches!(result, Err(ChangeControlError::Tier3Blocked { .. })));
+            assert!(!called);
+            assert!(audit.is_empty());
+        }
     }
 
     #[test]
