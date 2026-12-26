@@ -315,6 +315,42 @@ pub fn read_recent_audit_entries(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Tier1ActionAdapter;
 
+fn validate_tier1_pre_apply_snapshot(
+    snapshot: &Tier1PreApplySnapshot,
+    created_at_unix_ms: u64,
+) -> Result<(), ChangeControlError> {
+    if snapshot.system.profile != InstallProfile::Stock {
+        return Err(ChangeControlError::UnsupportedProfile {
+            profile: snapshot.system.profile,
+        });
+    }
+    if snapshot.rollback.profile != InstallProfile::Stock {
+        return Err(ChangeControlError::UnsupportedProfile {
+            profile: snapshot.rollback.profile,
+        });
+    }
+    if snapshot.system.contract.schema_version != 1 {
+        return Err(ChangeControlError::UnsupportedSnapshotSchema {
+            version: snapshot.system.contract.schema_version,
+        });
+    }
+    if !snapshot.shell_activation.is_windows {
+        return Err(ChangeControlError::UnsupportedPlatform);
+    }
+
+    let captured_at = [
+        snapshot.system.contract.captured_at_unix_ms,
+        snapshot.shell_activation.captured_at_unix_ms,
+        snapshot.rollback.captured_at_unix_ms,
+    ];
+    if created_at_unix_ms == 0
+        || captured_at.iter().any(|timestamp| *timestamp == 0 || *timestamp >= created_at_unix_ms)
+    {
+        return Err(ChangeControlError::PreApplySnapshotNotPrior);
+    }
+    Ok(())
+}
+
 impl Tier1ActionAdapter {
     /// Build a plan using only the exact value recorded in the supplied snapshot.
     pub fn build_show_file_extensions_plan(
@@ -322,31 +358,7 @@ impl Tier1ActionAdapter {
         created_at_unix_ms: u64,
     ) -> Result<ChangePlan, ChangeControlError> {
         let snapshot = pre_apply.ok_or(ChangeControlError::MissingPreApplySnapshot)?;
-        if snapshot.system.profile != InstallProfile::Stock {
-            return Err(ChangeControlError::UnsupportedProfile { profile: snapshot.system.profile });
-        }
-        if snapshot.rollback.profile != InstallProfile::Stock {
-            return Err(ChangeControlError::UnsupportedProfile { profile: snapshot.rollback.profile });
-        }
-        if snapshot.system.contract.schema_version != 1 {
-            return Err(ChangeControlError::UnsupportedSnapshotSchema {
-                version: snapshot.system.contract.schema_version,
-            });
-        }
-        if !snapshot.shell_activation.is_windows {
-            return Err(ChangeControlError::UnsupportedPlatform);
-        }
-
-        let captured_at = [
-            snapshot.system.contract.captured_at_unix_ms,
-            snapshot.shell_activation.captured_at_unix_ms,
-            snapshot.rollback.captured_at_unix_ms,
-        ];
-        if created_at_unix_ms == 0 || captured_at.iter().any(|timestamp| {
-            *timestamp == 0 || *timestamp >= created_at_unix_ms
-        }) {
-            return Err(ChangeControlError::PreApplySnapshotNotPrior);
-        }
+        validate_tier1_pre_apply_snapshot(snapshot, created_at_unix_ms)?;
 
         let target = TIER1_SHOW_FILE_EXTENSIONS_TARGET;
         if is_tier3_blocked(target) {
