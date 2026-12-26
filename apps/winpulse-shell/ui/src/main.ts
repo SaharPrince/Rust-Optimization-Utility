@@ -766,7 +766,7 @@ const renderCleanup = function () {
     '</section>' +
     '<section class="card">' +
       '<h2 class="section-title">Scan temporary files &amp; caches</h2>' +
-      '<p class="section-subtitle">Measures actual file sizes in known user and Windows temp/cache folders. The scan is bounded and read-only.</p>' +
+      '<p class="section-subtitle">Measures logical file lengths in known user and Windows temp/cache folders; this is not allocated-cluster or reclaimable-space accounting. The scan is bounded and read-only.</p>' +
       '<button class="button button-primary" id="storage-scan" type="button"' + (state.storageLoading ? ' disabled' : '') + '>' +
         (state.storageLoading ? "Scanning folders…" : "⌕ Scan directories &amp; cache") + '</button>' +
       '<div class="health-row"><div><strong>Files are only measured</strong><small>No file content is opened or deleted</small></div><span class="pill success">Dry run</span></div>' +
@@ -774,7 +774,7 @@ const renderCleanup = function () {
     '</section>' +
     '</div>' +
     '<section class="card storage-results-card"><div class="card-header"><h2 class="section-title">Directory size breakdown</h2><span class="pill">Read-only result</span></div>' +
-    (state.storageLoading ? '<div class="empty-state"><strong>Scanning approved locations…</strong>Walking a maximum of 50,000 entries and eight directory levels.</div>' : '') +
+    (state.storageLoading ? '<div class="empty-state"><strong>Scanning approved locations…</strong>Walking at most 50,000 entries per location and eight directory levels.</div>' : '') +
     renderStorageBreakdown() + '</section>' +
     infoBanner("<strong>Analysis only.</strong> The scan calculates file sizes and reports inaccessible or skipped locations. No cleanup, deletion, recycle-bin emptying or temp-file removal is performed.");
 };
@@ -785,7 +785,7 @@ const renderStorageBreakdown = function () {
       escapeHtml(state.storageError) + '</span><button class="button button-secondary" id="storage-retry" type="button">Retry scan</button></div>';
   }
   if (!state.storageScan) {
-    return '<div class="empty-state"><strong>No directory scan has run</strong>Scan user temporary folders and known Windows cache locations to measure actual file sizes. This is a dry run.</div>';
+    return '<div class="empty-state"><strong>No directory scan has run</strong>Scan user temporary folders and known Windows cache locations to measure logical file lengths, not allocated disk clusters. This is a dry run.</div>';
   }
 
   const result = state.storageScan;

@@ -25,6 +25,14 @@ use winpulse_core::{
     is_critical_service, is_valid_service_name,
 };
 
+static CHANGE_CONTROL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_change_control() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    CHANGE_CONTROL_LOCK
+        .lock()
+        .map_err(|_| "the change-control transaction lock is poisoned; restart WinPulse".to_owned())
+}
+
 /// Serve the three allow-listed frontend files directly from the executable.
 /// This avoids a PHF dependency while keeping the production UI self-contained.
 struct WinPulseAssets;
@@ -166,6 +174,7 @@ async fn set_service_startup_mode(
     startup_mode: ServiceStartupMode,
 ) -> Result<Tier1ActionResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _change_control_guard = lock_change_control()?;
         if !is_valid_service_name(&service_name) {
             return Err("service name contains unsupported characters".to_owned());
         }
@@ -227,6 +236,7 @@ async fn get_change_control_snapshot(
         .join("change-control.jsonl");
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _change_control_guard = lock_change_control()?;
         let diff = plan
             .dry_run_diff()
             .map_err(|error| format!("change plan preview rejected: {error}"))?;
@@ -424,6 +434,7 @@ async fn apply_tier1_action(
 ) -> Result<Tier1ActionResult, String> {
     let audit_path = change_audit_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _change_control_guard = lock_change_control()?;
         // The append-only journal is the source of the rollback value. Refuse
         // to mutate if its recent complete records cannot be parsed.
         let _existing_audit = recent_tier1_audit(&audit_path)?;
@@ -466,6 +477,7 @@ async fn rollback_last_action(
 ) -> Result<Tier1ActionResult, String> {
     let audit_path = change_audit_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _change_control_guard = lock_change_control()?;
         let events = recent_tier1_audit(&audit_path)?;
         let candidate = last_unrolled_tier1_action(&events)
             .ok_or_else(|| "no completed, unrolled Tier 1 action is available in the recent audit journal".to_owned())?;
