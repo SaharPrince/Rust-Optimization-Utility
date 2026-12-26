@@ -101,7 +101,7 @@ async fn get_activation_snapshot() -> Result<ShellActivationSnapshot, String> {
 /// Query the real Windows Service Control Manager inventory on a blocking worker.
 #[tauri::command]
 async fn list_services_and_startup() -> Result<ServiceInventory, String> {
-    let provider = PlatformServiceControlProvider::default();
+    let provider = PlatformServiceControlProvider;
     tauri::async_runtime::spawn_blocking(move || provider.list_services_and_startup())
         .await
         .map_err(|error| format!("service inventory worker failed: {error}"))?
@@ -110,7 +110,7 @@ async fn list_services_and_startup() -> Result<ServiceInventory, String> {
 /// Perform a bounded, read-only size scan of known temporary and cache folders.
 #[tauri::command]
 async fn scan_storage_breakdown() -> Result<StorageBreakdown, String> {
-    let provider = PlatformStorageProvider::default();
+    let provider = PlatformStorageProvider;
     tauri::async_runtime::spawn_blocking(move || provider.scan_storage_breakdown())
         .await
         .map_err(|error| format!("storage analysis worker failed: {error}"))?
@@ -182,7 +182,7 @@ async fn set_service_startup_mode(
             return Err(format!("Tier 3 protected service is blocked: {service_name}"));
         }
 
-        let provider = PlatformServiceControlProvider::default();
+        let provider = PlatformServiceControlProvider;
         let audit_path = change_audit_path(&app)?;
         let _existing_audit = recent_tier1_audit(&audit_path)?;
         let (snapshot, created_at_unix_ms) =

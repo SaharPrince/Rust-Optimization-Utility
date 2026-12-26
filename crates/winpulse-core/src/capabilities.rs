@@ -552,7 +552,7 @@ impl ServiceControlProvider for UnsupportedServiceControlProvider {
 }
 
 #[cfg(not(windows))]
-pub type PlatformServiceControlProvider = UnsupportedServiceControlProvider;
+pub use self::UnsupportedServiceControlProvider as PlatformServiceControlProvider;
 
 #[cfg(any(windows, test))]
 const MAX_STORAGE_SCAN_ENTRIES: u64 = 50_000;
@@ -810,7 +810,7 @@ impl StorageProvider for UnsupportedStorageProvider {
 }
 
 #[cfg(not(windows))]
-pub type PlatformStorageProvider = UnsupportedStorageProvider;
+pub use self::UnsupportedStorageProvider as PlatformStorageProvider;
 
 #[cfg(windows)]
 fn unix_time_ms() -> u64 {
