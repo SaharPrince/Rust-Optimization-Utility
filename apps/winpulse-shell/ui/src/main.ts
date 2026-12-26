@@ -22,6 +22,13 @@ const state = {
   changeControlPlanMalformed: false,
   changeControlLoading: false,
   changeControlPollActive: false,
+  tier1Preview: null,
+  tier1Audit: [],
+  tier1ActionBusy: false,
+  tier1ConfirmAction: null,
+  tier1ActionError: null,
+  tier1ActionMessage: null,
+  tier1ActionApplied: false,
   commandSelection: 0,
   commandResults: []
 };
@@ -183,7 +190,9 @@ const renderDashboard = function () {
 const renderChangeControlPanel = function () {
   const snapshot = state.changeControlSnapshot;
   const diff = snapshot && snapshot.diff;
-  const audit = snapshot && Array.isArray(snapshot.recentAudit) ? snapshot.recentAudit : [];
+  const audit = snapshot && Array.isArray(snapshot.recentAudit)
+    ? snapshot.recentAudit
+    : state.tier1Audit;
   const diffEntries = diff && Array.isArray(diff.entries) ? diff.entries : [];
 
   const planStatus = state.changeControlPlan
@@ -264,11 +273,72 @@ const renderChangeControlPanel = function () {
       '</section>' +
       '<section class="change-subpanel"><div class="change-subpanel-heading"><h3>Recent JSONL audit</h3>' +
         '<span class="pill">' + audit.length + ' loaded</span></div>' +
-        (snapshot ? '<ol class="change-journal-list">' + auditRows + '</ol>'
-          : '<div class="empty-state"><strong>Audit not queried yet</strong>The recent journal is read together with a validated ChangePlan.</div>') +
+        (snapshot || audit.length ? '<ol class="change-journal-list">' + auditRows + '</ol>'
+          : '<div class="empty-state"><strong>Audit not queried yet</strong>The recent journal appears after a guarded Tier 1 action or a validated ChangePlan query.</div>') +
       '</section>' +
     '</div>' +
     '<p class="change-plan-footnote">Expected file: a serialized ChangePlan with a Stock profile, non-empty changes, and matching rollback entries captured before the plan timestamp. The core revalidates all safety rules, including IFEO and Winlogon denylists.</p>' +
+    '</section>';
+};
+
+
+const renderTier1ActionControls = function () {
+  const preview = state.tier1Preview;
+  const entry = preview && preview.diff && Array.isArray(preview.diff.entries)
+    ? preview.diff.entries[0]
+    : null;
+  const before = preview && preview.beforeValue !== null
+    ? preview.beforeValue
+    : "(value absent)";
+  const after = preview && preview.afterValue !== null
+    ? preview.afterValue
+    : "(value absent)";
+
+  const previewDetails = entry
+    ? '<div class="change-plan-status"><strong>Show known file extensions · Tier 1</strong><span>' +
+      escapeHtml(entry.target) + '</span></div>' +
+      '<div class="stat-list"><div class="stat-item"><span>Captured before-value</span><strong>' +
+      escapeHtml(before) + '</strong></div><div class="stat-item"><span>Proposed value</span><strong>' +
+      escapeHtml(after) + '</strong></div></div>'
+    : '<div class="empty-state"><strong>No action preview</strong>Capture a fresh Windows Stock snapshot to see the real current value and proposed change.</div>';
+
+  const confirmation = state.tier1ConfirmAction
+    ? '<div class="change-alert change-alert-malformed" role="alert"><strong>' +
+      (state.tier1ConfirmAction === "apply" ? "Confirm this Windows setting change" : "Confirm rollback of the last Tier 1 action") +
+      '</strong><p>' +
+      (state.tier1ConfirmAction === "apply"
+        ? "WinPulse will set the current user's Explorer HideFileExt value to 0. The backend will re-check that the current value still matches the preview and will append the pre-apply value to the audit journal."
+        : "WinPulse will restore the exact HideFileExt value saved by the last completed, not-yet-rolled-back action. The backend will refuse if the current value has changed since that action.") +
+      '</p><div class="change-control-actions">' +
+      '<button class="button button-primary" id="tier1-confirm" type="button"' +
+      (state.tier1ActionBusy ? ' disabled' : '') + '>' +
+      (state.tier1ConfirmAction === "apply" ? "Confirm apply" : "Confirm rollback") +
+      '</button><button class="button button-secondary" id="tier1-cancel" type="button"' +
+      (state.tier1ActionBusy ? ' disabled' : '') + '>Cancel</button></div></div>'
+    : "";
+
+  const error = state.tier1ActionError
+    ? '<div class="change-alert change-alert-error" role="alert"><strong>Tier 1 action failed.</strong><p>' +
+      escapeHtml(state.tier1ActionError) + '</p></div>'
+    : "";
+  const message = state.tier1ActionMessage
+    ? '<div class="info-banner" role="status"><span class="info-icon">✓</span><p>' +
+      escapeHtml(state.tier1ActionMessage) + '</p></div>'
+    : "";
+
+  return '<section class="card change-control-panel">' +
+    '<div class="card-header change-control-header"><div><h2 class="section-title">Tier 1 · File Explorer</h2>' +
+      '<p class="section-subtitle">Show known file extensions for the current user. Preview first; applying and rollback require a separate confirmation.</p></div>' +
+      '<div class="change-control-actions"><button class="button button-secondary" id="tier1-preview" type="button"' +
+      (state.tier1ActionBusy ? ' disabled' : '') + '>Preview action</button>' +
+      '<button class="button button-secondary" id="tier1-rollback-review" type="button"' +
+      (state.tier1ActionBusy ? ' disabled' : '') + '>Rollback last action</button></div></div>' +
+    previewDetails +
+    (preview ? '<div class="change-control-actions"><button class="button button-primary" id="tier1-apply-review" type="button"' +
+      (state.tier1ActionBusy ? ' disabled' : '') + '>Review &amp; apply</button></div>' : '') +
+    (state.tier1ActionBusy ? '<div class="change-loading" role="status">Capturing and validating the Stock pre-apply snapshot…</div>' : '') +
+    confirmation + error + message +
+    '<p class="change-plan-footnote">Only HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\HideFileExt is eligible. The action cannot address IFEO, Winlogon, or arbitrary registry paths.</p>' +
     '</section>';
 };
 
@@ -293,6 +363,7 @@ const renderTweaks = function () {
         '<div class="health-row"><div><strong>Tier 3 targets</strong><small>IFEO and Winlogon remain hard-blocked</small></div><span class="pill danger">Blocked</span></div>' +
       '</section>' +
     '</div>' +
+    renderTier1ActionControls() +
     renderChangeControlPanel() +
     infoBanner("<strong>Safety boundary.</strong> This view only validates and displays a real plan and its journal. Applying or rolling back a change still requires the guarded core adapter and its pre-apply Stock snapshot.");
 };
@@ -424,6 +495,101 @@ async function refreshChangeControl() {
     state.changeControlLoading = false;
     state.changeControlPollActive = false;
     if (state.page === "tweaks") renderPage();
+  }
+}
+
+
+async function previewTier1Action() {
+  if (state.tier1ActionBusy) return;
+  state.tier1ActionBusy = true;
+  state.tier1ActionError = null;
+  state.tier1ActionMessage = null;
+  state.tier1ConfirmAction = null;
+  state.tier1Preview = null;
+  if (state.page === "tweaks") renderPage();
+
+  try {
+    const result = await invoke("preview_tier1_action");
+    if (!result || typeof result.planId !== "string" || !result.diff ||
+        !Array.isArray(result.diff.entries) || result.diff.entries.length !== 1 ||
+        result.diff.profile !== "stock" ||
+        !(result.beforeValue === null || typeof result.beforeValue === "string") ||
+        !(result.afterValue === null || typeof result.afterValue === "string")) {
+      throw new Error("The Tier 1 preview command returned a malformed response.");
+    }
+    state.tier1Preview = result;
+  } catch (error) {
+    state.tier1ActionError = error instanceof Error ? error.message : String(error);
+  } finally {
+    state.tier1ActionBusy = false;
+    if (state.page === "tweaks") renderPage();
+  }
+}
+
+async function confirmTier1Action() {
+  const action = state.tier1ConfirmAction;
+  if (!action || state.tier1ActionBusy) return;
+  if (action === "apply" && !state.tier1Preview) return;
+
+  state.tier1ActionBusy = true;
+  state.tier1ActionError = null;
+  state.tier1ActionMessage = null;
+  if (state.page === "tweaks") renderPage();
+
+  try {
+    const result = action === "apply"
+      ? await invoke("apply_tier1_action", { expectedBefore: state.tier1Preview.beforeValue })
+      : await invoke("rollback_last_action");
+    if (!result || !result.report || !result.report.diff ||
+        !Array.isArray(result.report.appliedTargets) || !Array.isArray(result.recentAudit)) {
+      throw new Error("The Tier 1 action command returned a malformed result.");
+    }
+    state.tier1Audit = result.recentAudit;
+    state.changeControlSnapshot = null;
+    state.tier1ActionApplied = result.action === "applied" && result.report.appliedTargets.length > 0;
+    state.tier1ActionMessage = result.action === "rolled_back"
+      ? "The most recent eligible Tier 1 action was rolled back and recorded in the JSONL journal."
+      : (result.report.appliedTargets.length
+        ? "File Explorer will now show known file extensions. The pre-apply value is saved in the audit journal."
+        : "File extensions were already shown. No registry write was needed.");
+    state.tier1Preview = null;
+    state.tier1ConfirmAction = null;
+  } catch (error) {
+    state.tier1ActionError = error instanceof Error ? error.message : String(error);
+  } finally {
+    state.tier1ActionBusy = false;
+    if (state.page === "tweaks") renderPage();
+  }
+}
+
+function bindTier1ActionControls() {
+  const previewButton = document.getElementById("tier1-preview");
+  const applyReviewButton = document.getElementById("tier1-apply-review");
+  const rollbackReviewButton = document.getElementById("tier1-rollback-review");
+  const confirmButton = document.getElementById("tier1-confirm");
+  const cancelButton = document.getElementById("tier1-cancel");
+
+  if (previewButton) previewButton.addEventListener("click", previewTier1Action);
+  if (applyReviewButton) {
+    applyReviewButton.addEventListener("click", function () {
+      state.tier1ConfirmAction = "apply";
+      state.tier1ActionError = null;
+      renderPage();
+    });
+  }
+  if (rollbackReviewButton) {
+    rollbackReviewButton.addEventListener("click", function () {
+      state.tier1ConfirmAction = "rollback";
+      state.tier1ActionError = null;
+      renderPage();
+    });
+  }
+  if (confirmButton) confirmButton.addEventListener("click", confirmTier1Action);
+  if (cancelButton) {
+    cancelButton.addEventListener("click", function () {
+      state.tier1ConfirmAction = null;
+      renderPage();
+    });
   }
 }
 
@@ -678,6 +844,7 @@ async function refreshActivation() {
 }
 
 function bindPageControls() {
+  bindTier1ActionControls();
   const refreshActivationButton = document.getElementById("activation-refresh");
   if (refreshActivationButton) refreshActivationButton.addEventListener("click", refreshActivation);
 

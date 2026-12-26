@@ -356,14 +356,7 @@ impl Tier1ActionAdapter {
             .ok_or_else(|| ChangeControlError::MissingRollbackEntry { target: target.to_owned() })?
             .value
             .clone();
-        match before.as_deref() {
-            None | Some("0" | "1") => {}
-            Some(value) => {
-                return Err(ChangeControlError::InvalidTier1SnapshotValue {
-                    value: value.to_owned(),
-                });
-            }
-        }
+        validate_hide_file_extensions_value(before.as_deref())?;
 
         Ok(ChangePlan {
             id: format!("tier1-show-file-extensions-{created_at_unix_ms}"),
@@ -395,15 +388,161 @@ impl Tier1ActionAdapter {
             rollback_show_file_extensions,
         )
     }
+
+    /// Build a rollback plan only from a completed action's audit-recorded
+    /// pre-apply value and a fresh snapshot of the current value. Both values
+    /// are restricted to the fixed HideFileExt REG_DWORD adapter.
+    pub fn build_rollback_show_file_extensions_plan(
+        pre_apply: Option<&Tier1PreApplySnapshot>,
+        original_plan_id: &str,
+        original_change: &PlannedChange,
+        original_rollback: &RollbackEntry,
+        created_at_unix_ms: u64,
+    ) -> Result<ChangePlan, ChangeControlError> {
+        let snapshot = pre_apply.ok_or(ChangeControlError::MissingPreApplySnapshot)?;
+        validate_tier1_pre_apply_snapshot(snapshot, created_at_unix_ms)?;
+
+        let target = TIER1_SHOW_FILE_EXTENSIONS_TARGET;
+        if !original_plan_id.starts_with("tier1-show-file-extensions-")
+            || normalize_target(&original_change.target) != normalize_target(target)
+            || normalize_target(&original_rollback.target) != normalize_target(target)
+        {
+            return Err(ChangeControlError::Tier3Blocked { target: original_change.target.clone() });
+        }
+        if original_change.before != original_rollback.value {
+            return Err(ChangeControlError::RollbackValueMismatch { target: target.to_owned() });
+        }
+        validate_hide_file_extensions_value(original_change.before.as_deref())?;
+        validate_hide_file_extensions_value(original_change.after.as_deref())?;
+        validate_hide_file_extensions_value(original_rollback.value.as_deref())?;
+
+        let current = find_rollback_entry(&snapshot.rollback, target)
+            .ok_or_else(|| ChangeControlError::MissingRollbackEntry { target: target.to_owned() })?
+            .value
+            .clone();
+        if current != original_change.after {
+            return Err(ChangeControlError::RollbackValueMismatch { target: target.to_owned() });
+        }
+
+        Ok(ChangePlan {
+            id: format!("tier1-rollback-of-{original_plan_id}"),
+            profile: InstallProfile::Stock,
+            created_at_unix_ms,
+            changes: vec![PlannedChange {
+                target: target.to_owned(),
+                before: current,
+                after: original_rollback.value.clone(),
+                rationale: format!("Restore the captured pre-apply value from {original_plan_id}"),
+            }],
+            rollback: snapshot.rollback.clone(),
+        })
+    }
+
+    /// Restore the exact value recorded by the original completed action.
+    /// The current value is re-snapshotted and compared before any registry
+    /// write, and this rollback itself is protected by the same executor.
+    pub fn execute_rollback_show_file_extensions<W: Write>(
+        pre_apply: Option<&Tier1PreApplySnapshot>,
+        original_plan_id: &str,
+        original_change: &PlannedChange,
+        original_rollback: &RollbackEntry,
+        created_at_unix_ms: u64,
+        audit: &mut W,
+    ) -> Result<ExecutionReport, ChangeControlError> {
+        let plan = Self::build_rollback_show_file_extensions_plan(
+            pre_apply,
+            original_plan_id,
+            original_change,
+            original_rollback,
+            created_at_unix_ms,
+        )?;
+        execute_with_rollback(
+            &plan,
+            audit,
+            apply_show_file_extensions,
+            rollback_show_file_extensions,
+        )
+    }
 }
 
 fn apply_show_file_extensions(change: &PlannedChange) -> Result<(), String> {
-    if normalize_target(&change.target) != normalize_target(TIER1_SHOW_FILE_EXTENSIONS_TARGET)
-        || change.after.as_deref() != Some("0")
-    {
+    if normalize_target(&change.target) != normalize_target(TIER1_SHOW_FILE_EXTENSIONS_TARGET) {
         return Err(format!("unsupported Tier 1 Explorer change: {}", change.target));
     }
-    set_hide_file_extensions(Some("0"))
+    validate_hide_file_extensions_value(change.after.as_deref())
+        .map_err(|error| error.to_string())?;
+
+    let current = read_hide_file_extensions_value()?;
+    if current != change.before {
+        return Err("HideFileExt changed after the pre-apply snapshot; refresh the preview".to_owned());
+    }
+    set_hide_file_extensions(change.after.as_deref())
+}
+
+fn validate_hide_file_extensions_value(value: Option<&str>) -> Result<(), ChangeControlError> {
+    match value {
+        None | Some("0" | "1") => Ok(()),
+        Some(value) => Err(ChangeControlError::InvalidTier1SnapshotValue {
+            value: value.to_owned(),
+        }),
+    }
+}
+
+/// Read the current per-user HideFileExt REG_DWORD. Missing key/value is
+/// represented as None; access errors and unexpected registry types fail closed.
+#[cfg(target_os = "windows")]
+pub fn read_hide_file_extensions_value() -> Result<Option<String>, String> {
+    use std::process::Command;
+
+    let output = Command::new("reg.exe")
+        .args(["query", TIER1_EXPLORER_ADVANCED_KEY, "/v", "HideFileExt"])
+        .output()
+        .map_err(|error| format!("could not query HideFileExt: {error}"))?;
+
+    if !output.status.success() {
+        let details = format!(
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let normalized = details.to_ascii_lowercase();
+        if normalized.contains("unable to find the specified registry key or value")
+            || normalized.contains("cannot find the file specified")
+        {
+            return Ok(None);
+        }
+        return Err(format!("could not read HideFileExt ({}): {}", output.status, details.trim()));
+    }
+
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else { continue };
+        if !name.eq_ignore_ascii_case("HideFileExt") {
+            continue;
+        }
+        let value_type = fields.next().unwrap_or_default();
+        let raw_value = fields.next().unwrap_or_default();
+        if !value_type.eq_ignore_ascii_case("REG_DWORD") {
+            return Err(format!("HideFileExt has unexpected registry type: {value_type}"));
+        }
+        let parsed = raw_value
+            .strip_prefix("0x")
+            .and_then(|value| u32::from_str_radix(value, 16).ok())
+            .or_else(|| raw_value.parse::<u32>().ok())
+            .ok_or_else(|| format!("could not parse HideFileExt REG_DWORD value: {raw_value}"))?;
+        return match parsed {
+            0 => Ok(Some("0".to_owned())),
+            1 => Ok(Some("1".to_owned())),
+            value => Err(format!("unsupported HideFileExt REG_DWORD value: {value}")),
+        };
+    }
+
+    Ok(None)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn read_hide_file_extensions_value() -> Result<Option<String>, String> {
+    Err("the Explorer registry adapter requires a Windows host".to_owned())
 }
 
 fn rollback_show_file_extensions(entry: &RollbackEntry) -> Result<(), String> {
@@ -535,13 +674,16 @@ where
         match apply(change) {
             Ok(()) => {
                 applied.push(change);
+                let rollback_entry = find_rollback_entry(&plan.rollback, &change.target)
+                    .expect("validated plans contain a matching rollback entry")
+                    .clone();
                 if let Err(error) = record_event(
                     audit,
                     plan,
                     AuditEventKind::ChangeApplied,
                     None,
                     Some(change.clone()),
-                    None,
+                    Some(rollback_entry),
                     None,
                 ) {
                     failure = Some(format!(
@@ -852,6 +994,50 @@ mod tests {
     }
 
     #[test]
+    fn tier1_rollback_plan_uses_saved_value_and_rejects_stale_current_state() {
+        let mut current_snapshot = sample_tier1_snapshot();
+        current_snapshot.rollback.entries[0].value = Some("0".to_owned());
+        let original_change = PlannedChange {
+            target: TIER1_SHOW_FILE_EXTENSIONS_TARGET.to_owned(),
+            before: Some("1".to_owned()),
+            after: Some("0".to_owned()),
+            rationale: "show known file extensions".to_owned(),
+        };
+        let original_rollback = RollbackEntry {
+            target: TIER1_SHOW_FILE_EXTENSIONS_TARGET.to_owned(),
+            value: Some("1".to_owned()),
+        };
+        let rollback_plan = Tier1ActionAdapter::build_rollback_show_file_extensions_plan(
+            Some(&current_snapshot),
+            "tier1-show-file-extensions-200",
+            &original_change,
+            &original_rollback,
+            300,
+        )
+        .expect("valid rollback plan");
+        assert_eq!(rollback_plan.profile, InstallProfile::Stock);
+        assert_eq!(rollback_plan.rollback.profile, InstallProfile::Stock);
+        assert_eq!(
+            rollback_plan.id,
+            "tier1-rollback-of-tier1-show-file-extensions-200"
+        );
+        assert_eq!(rollback_plan.changes[0].before.as_deref(), Some("0"));
+        assert_eq!(rollback_plan.changes[0].after.as_deref(), Some("1"));
+
+        current_snapshot.rollback.entries[0].value = Some("1".to_owned());
+        assert!(matches!(
+            Tier1ActionAdapter::build_rollback_show_file_extensions_plan(
+                Some(&current_snapshot),
+                "tier1-show-file-extensions-200",
+                &original_change,
+                &original_rollback,
+                300
+            ),
+            Err(ChangeControlError::RollbackValueMismatch { .. })
+        ));
+    }
+
+    #[test]
     fn dry_run_returns_a_before_after_diff_without_mutating() {
         let diff = sample_plan().dry_run_diff().expect("valid dry-run");
         assert_eq!(diff.entries.len(), 1);
@@ -927,6 +1113,7 @@ mod tests {
         assert_eq!(decoded[0].kind, AuditEventKind::DryRunReady);
         assert_eq!(decoded[1].kind, AuditEventKind::MutationStarted);
         assert_eq!(decoded[2].kind, AuditEventKind::ChangeApplied);
+        assert_eq!(decoded[2].rollback_entry.as_ref().unwrap().value.as_deref(), Some("enabled"));
         assert_eq!(decoded[3].kind, AuditEventKind::Completed);
     }
 
