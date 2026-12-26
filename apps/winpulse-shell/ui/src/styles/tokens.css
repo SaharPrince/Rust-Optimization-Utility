@@ -861,3 +861,121 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     flex-direction: column;
   }
 }
+
+
+/* Phase 3 admin foundation: native confirmation and backend result states. */
+.error-banner, .success-banner, .warning-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 13px 0;
+  padding: 13px 15px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--surface-soft);
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.error-banner { border-color: color-mix(in srgb, var(--danger) 42%, var(--border)); }
+.error-banner strong { color: var(--danger); }
+.success-banner { border-color: color-mix(in srgb, var(--success) 42%, var(--border)); }
+.success-banner strong { color: var(--success); }
+.warning-banner { border-color: color-mix(in srgb, var(--warning) 42%, var(--border)); }
+.warning-banner strong { color: var(--warning); }
+.service-card, .storage-results-card { margin-top: var(--space-4); }
+.service-inventory-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 4px 0 13px;
+}
+.service-inventory-toolbar > div { display: grid; gap: 4px; }
+.service-inventory-toolbar strong { font-size: 11px; }
+.service-inventory-toolbar small, .table-secondary {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-subtle);
+  font-size: 9px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.service-table { min-width: 650px; }
+.service-table td { vertical-align: middle; }
+.service-mode-select {
+  min-width: 116px;
+  min-height: 31px;
+  padding: 0 25px 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-soft);
+  color: var(--text);
+  font-size: 10px;
+}
+.startup-mode-label { color: var(--text); font-size: 10px; text-transform: capitalize; }
+.service-footnote { margin: 14px 0 0; }
+.scan-inline-status { color: var(--text-subtle); font-size: 10px; }
+.service-confirm-dialog {
+  width: min(500px, calc(100vw - 32px));
+  max-width: 500px;
+  padding: 23px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-large);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 26px 80px rgba(0, 0, 0, .38);
+}
+.service-confirm-dialog::backdrop { background: rgba(4, 8, 13, .68); backdrop-filter: blur(4px); }
+.dialog-eyebrow { margin-bottom: 9px; color: var(--accent); font-size: 9px; font-weight: 800; letter-spacing: .14em; }
+.service-confirm-dialog h2 { margin: 0 0 11px; font-size: 18px; letter-spacing: -.4px; }
+.service-confirm-dialog p { color: var(--text-muted); font-size: 11px; line-height: 1.6; }
+.service-confirm-dialog p strong { color: var(--text); }
+.service-confirm-dialog code { color: var(--accent); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.dialog-change-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+}
+.dialog-change-row span { color: var(--text-muted); }
+.dialog-change-row strong { color: var(--text); text-transform: capitalize; }
+.service-confirm-dialog .dialog-warning {
+  margin: 14px 0 18px;
+  padding: 11px;
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border));
+  border-radius: var(--radius-small);
+  background: color-mix(in srgb, var(--warning) 7%, var(--surface));
+}
+.dialog-actions { display: flex; justify-content: flex-end; gap: 9px; }
+.button:disabled { opacity: .55; cursor: not-allowed; }
+.storage-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 9px;
+  margin: 8px 0 15px;
+}
+.storage-summary {
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--surface-soft);
+}
+.storage-summary small { color: var(--text-subtle); font-size: 9px; }
+.storage-summary strong { font-size: 16px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.storage-table { min-width: 620px; }
+.warning-list { display: grid; gap: 5px; padding-left: 17px; margin: 0; }
+.warning-list li { overflow-wrap: anywhere; }
+@media (max-width: 690px) {
+  .service-inventory-toolbar { align-items: flex-start; flex-direction: column; }
+  .storage-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .service-confirm-dialog { padding: 17px; }
+}

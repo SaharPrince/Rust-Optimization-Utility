@@ -6,7 +6,13 @@
 //! order if a later step fails. Each mutation callback must be atomic: Err
 //! means that the individual change was not applied.
 
-use crate::{is_tier3_blocked, InstallProfile, RiskTier, ShellActivationSnapshot, SystemSnapshot};
+use crate::{
+    capabilities::{
+        is_critical_service, is_valid_service_name, service_name_from_startup_target,
+        service_startup_target, ServiceControlProvider, ServiceStartupMode,
+    },
+    is_tier3_blocked, InstallProfile, RiskTier, ShellActivationSnapshot, SystemSnapshot,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -129,6 +135,15 @@ pub struct ExecutionReport {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tier1PreApplySnapshot {
+    pub system: SystemSnapshot,
+    pub shell_activation: ShellActivationSnapshot,
+    pub rollback: StockRollbackSnapshot,
+}
+
+/// Coherent Stock and shell snapshots plus the exact original service start mode.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServicePreApplySnapshot {
     pub system: SystemSnapshot,
     pub shell_activation: ShellActivationSnapshot,
     pub rollback: StockRollbackSnapshot,
@@ -479,6 +494,150 @@ impl Tier1ActionAdapter {
             audit,
             apply_show_file_extensions,
             rollback_show_file_extensions,
+        )
+    }
+}
+
+/// Guarded adapter for changing only a Win32 service's startup configuration.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ServiceStartupAdapter;
+
+impl ServiceStartupAdapter {
+    /// Capture the provider state into a Stock rollback plan, then execute
+    /// through the same audited transaction engine used by Tier 1 changes.
+    pub fn execute_set_startup_mode<P, W>(
+        provider: &P,
+        pre_apply: Option<&ServicePreApplySnapshot>,
+        service_name: &str,
+        requested_mode: ServiceStartupMode,
+        created_at_unix_ms: u64,
+        audit: &mut W,
+    ) -> Result<ExecutionReport, ChangeControlError>
+    where
+        P: ServiceControlProvider + ?Sized,
+        W: Write,
+    {
+        if !is_valid_service_name(service_name) {
+            return Err(ChangeControlError::Tier3Blocked {
+                target: service_startup_target(service_name),
+            });
+        }
+        if is_critical_service(service_name) {
+            return Err(ChangeControlError::Tier3Blocked {
+                target: service_startup_target(service_name),
+            });
+        }
+
+        let snapshot = pre_apply.ok_or(ChangeControlError::MissingPreApplySnapshot)?;
+        if snapshot.system.profile != InstallProfile::Stock
+            || snapshot.rollback.profile != InstallProfile::Stock
+        {
+            return Err(ChangeControlError::UnsupportedProfile {
+                profile: snapshot.system.profile,
+            });
+        }
+        if snapshot.system.contract.schema_version != 1 {
+            return Err(ChangeControlError::UnsupportedSnapshotSchema {
+                version: snapshot.system.contract.schema_version,
+            });
+        }
+        if !snapshot.shell_activation.is_windows {
+            return Err(ChangeControlError::UnsupportedPlatform);
+        }
+
+        let timestamps = [
+            snapshot.system.contract.captured_at_unix_ms,
+            snapshot.shell_activation.captured_at_unix_ms,
+            snapshot.rollback.captured_at_unix_ms,
+        ];
+        if created_at_unix_ms == 0
+            || timestamps.iter().any(|value| *value == 0 || *value >= created_at_unix_ms)
+        {
+            return Err(ChangeControlError::PreApplySnapshotNotPrior);
+        }
+        if snapshot.rollback.captured_at_unix_ms > created_at_unix_ms {
+            return Err(ChangeControlError::RollbackSnapshotNotPrior);
+        }
+
+        let target = service_startup_target(service_name);
+        if is_tier3_blocked(&target) {
+            return Err(ChangeControlError::Tier3Blocked { target });
+        }
+        let before_mode = provider
+            .get_startup_mode(service_name)
+            .map_err(|error| ChangeControlError::Execution {
+                cause: format!("could not capture service startup mode: {error}"),
+                rollback_failures: Vec::new(),
+            })?;
+        let before = Some(before_mode.as_str().to_owned());
+        let rollback_entry = snapshot
+            .rollback
+            .entries
+            .iter()
+            .find(|entry| entry.target.eq_ignore_ascii_case(&target))
+            .ok_or_else(|| ChangeControlError::MissingRollbackEntry {
+                target: target.clone(),
+            })?;
+        if rollback_entry.value != before {
+            return Err(ChangeControlError::RollbackValueMismatch {
+                target: target.clone(),
+            });
+        }
+
+        let plan = ChangePlan {
+            id: format!("service-startup-{}-{created_at_unix_ms}", service_name.to_ascii_lowercase()),
+            profile: InstallProfile::Stock,
+            created_at_unix_ms,
+            changes: vec![PlannedChange {
+                target: target.clone(),
+                before: before.clone(),
+                after: Some(requested_mode.as_str().to_owned()),
+                rationale: format!("Change {service_name} startup configuration only"),
+            }],
+            rollback: snapshot.rollback.clone(),
+        };
+
+        execute_with_rollback(
+            &plan,
+            audit,
+            |change| {
+                let Some(name) = service_name_from_startup_target(&change.target) else {
+                    return Err("invalid service startup change target".to_owned());
+                };
+                if is_critical_service(name) || !is_valid_service_name(name) {
+                    return Err(format!("service {name} is protected"));
+                }
+                let current = provider.get_startup_mode(name)?;
+                if Some(current.as_str().to_owned()) != change.before {
+                    return Err(format!(
+                        "service {name} startup mode changed after snapshot; refresh the inventory"
+                    ));
+                }
+                let next = change
+                    .after
+                    .as_deref()
+                    .and_then(ServiceStartupMode::parse)
+                    .ok_or_else(|| "requested service startup mode is invalid".to_owned())?;
+                provider.set_startup_mode(name, next)
+            },
+            |entry| {
+                let Some(name) = service_name_from_startup_target(&entry.target) else {
+                    return Err("invalid service rollback target".to_owned());
+                };
+                let expected_applied = requested_mode;
+                let current = provider.get_startup_mode(name)?;
+                if current != expected_applied {
+                    return Err(format!(
+                        "service {name} startup mode changed after apply; refusing to overwrite the newer value"
+                    ));
+                }
+                let original = entry
+                    .value
+                    .as_deref()
+                    .and_then(ServiceStartupMode::parse)
+                    .ok_or_else(|| "saved service startup mode is invalid".to_owned())?;
+                provider.set_startup_mode(name, original)
+            },
         )
     }
 }
@@ -924,10 +1083,11 @@ mod tests {
     use super::{
         apply_show_file_extensions_with, execute_with_rollback, AuditEvent, AuditEventKind,
         ChangeControlError, ChangePlan, DiffOperation, PlannedChange, RollbackEntry,
-        StockRollbackSnapshot, Tier1ActionAdapter, Tier1PreApplySnapshot,
-        TIER1_SHOW_FILE_EXTENSIONS_TARGET,
+        ServicePreApplySnapshot, ServiceStartupAdapter, StockRollbackSnapshot, Tier1ActionAdapter,
+        Tier1PreApplySnapshot, TIER1_SHOW_FILE_EXTENSIONS_TARGET,
     };
     use crate::{InstallProfile, ShellActivationSnapshot, SnapshotContract, SystemSnapshot};
+    use std::io::{self, Write};
 
     fn sample_tier1_snapshot() -> Tier1PreApplySnapshot {
         let system = SystemSnapshot {
@@ -1241,6 +1401,189 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    struct FakeServiceProvider {
+        mode: std::sync::Mutex<crate::capabilities::ServiceStartupMode>,
+    }
+
+    impl FakeServiceProvider {
+        fn with_mode(mode: crate::capabilities::ServiceStartupMode) -> Self {
+            Self { mode: std::sync::Mutex::new(mode) }
+        }
+
+        fn mode(&self) -> crate::capabilities::ServiceStartupMode {
+            *self.mode.lock().expect("fake service lock")
+        }
+    }
+
+    impl crate::capabilities::ServiceControlProvider for FakeServiceProvider {
+        fn list_services_and_startup(
+            &self,
+        ) -> crate::capabilities::ProviderResult<crate::capabilities::ServiceInventory> {
+            Ok(crate::capabilities::ServiceInventory::default())
+        }
+
+        fn get_startup_mode(
+            &self,
+            _service_name: &str,
+        ) -> crate::capabilities::ProviderResult<crate::capabilities::ServiceStartupMode> {
+            Ok(self.mode())
+        }
+
+        fn set_startup_mode(
+            &self,
+            _service_name: &str,
+            startup_mode: crate::capabilities::ServiceStartupMode,
+        ) -> crate::capabilities::ProviderResult<()> {
+            *self.mode.lock().expect("fake service lock") = startup_mode;
+            Ok(())
+        }
+    }
+
+    fn sample_service_pre_apply_snapshot(
+        mode: crate::capabilities::ServiceStartupMode,
+    ) -> ServicePreApplySnapshot {
+        ServicePreApplySnapshot {
+            system: SystemSnapshot {
+                contract: crate::SnapshotContract {
+                    schema_version: 1,
+                    captured_at_unix_ms: 100,
+                },
+                profile: InstallProfile::Stock,
+                telemetry: crate::TelemetrySnapshot::default(),
+            },
+            shell_activation: ShellActivationSnapshot {
+                is_windows: true,
+                winlogon_shell: None,
+                winlogon_userinit: None,
+                ifeo_subkeys: Vec::new(),
+                captured_at_unix_ms: 100,
+            },
+            rollback: StockRollbackSnapshot {
+                profile: InstallProfile::Stock,
+                captured_at_unix_ms: 101,
+                entries: vec![RollbackEntry {
+                    target: crate::capabilities::service_startup_target("WSearch"),
+                    value: Some(mode.as_str().to_owned()),
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn service_startup_adapter_records_stock_rollback_and_applies_requested_mode() {
+        use crate::capabilities::ServiceStartupMode;
+
+        let provider = FakeServiceProvider::with_mode(ServiceStartupMode::Manual);
+        let snapshot = sample_service_pre_apply_snapshot(ServiceStartupMode::Manual);
+        let mut audit = Vec::new();
+        let report = ServiceStartupAdapter::execute_set_startup_mode(
+            &provider,
+            Some(&snapshot),
+            "WSearch",
+            ServiceStartupMode::Disabled,
+            102,
+            &mut audit,
+        )
+        .expect("unprotected Win32 service startup change");
+        assert_eq!(provider.mode(), ServiceStartupMode::Disabled);
+        assert_eq!(report.diff.profile, InstallProfile::Stock);
+        assert_eq!(report.applied_targets, vec!["service://wsearch/startup"]);
+        let events = audit
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice::<AuditEvent>(line).expect("valid audit event"))
+            .collect::<Vec<_>>();
+        assert!(events.iter().any(|event| {
+            event.kind == AuditEventKind::ChangeApplied
+                && event.rollback_entry.as_ref().and_then(|entry| entry.value.as_deref())
+                    == Some("manual")
+        }));
+    }
+
+    #[test]
+    fn service_startup_adapter_blocks_critical_services_before_provider_write() {
+        use crate::capabilities::ServiceStartupMode;
+
+        let provider = FakeServiceProvider::with_mode(ServiceStartupMode::Automatic);
+        let snapshot = sample_service_pre_apply_snapshot(ServiceStartupMode::Automatic);
+        let mut audit = Vec::new();
+        let error = ServiceStartupAdapter::execute_set_startup_mode(
+            &provider,
+            Some(&snapshot),
+            "WinDefend",
+            ServiceStartupMode::Disabled,
+            102,
+            &mut audit,
+        )
+        .expect_err("critical Windows Defender service must be blocked");
+        assert!(matches!(error, ChangeControlError::Tier3Blocked { .. }));
+        assert_eq!(provider.mode(), ServiceStartupMode::Automatic);
+        assert!(audit.is_empty());
+    }
+
+    struct FailAfterTwoFlushes {
+        successful_flushes: usize,
+    }
+
+    impl Write for FailAfterTwoFlushes {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.successful_flushes < 2 {
+                self.successful_flushes += 1;
+                Ok(())
+            } else {
+                Err(io::Error::other("simulated audit disk failure"))
+            }
+        }
+    }
+
+    #[test]
+    fn service_startup_adapter_restores_original_mode_when_audit_write_fails() {
+        use crate::capabilities::ServiceStartupMode;
+
+        let provider = FakeServiceProvider::with_mode(ServiceStartupMode::Manual);
+        let snapshot = sample_service_pre_apply_snapshot(ServiceStartupMode::Manual);
+        let mut audit = FailAfterTwoFlushes { successful_flushes: 0 };
+        let error = ServiceStartupAdapter::execute_set_startup_mode(
+            &provider,
+            Some(&snapshot),
+            "WSearch",
+            ServiceStartupMode::Disabled,
+            102,
+            &mut audit,
+        )
+        .expect_err("journal failure after apply must fail the transaction");
+        assert!(matches!(error, ChangeControlError::Execution { .. }));
+        assert_eq!(
+            provider.mode(),
+            ServiceStartupMode::Manual,
+            "the service configuration must be restored after journal failure"
+        );
+    }
+
+    #[test]
+    fn service_startup_adapter_refuses_stale_snapshot_before_write() {
+        use crate::capabilities::ServiceStartupMode;
+
+        let provider = FakeServiceProvider::with_mode(ServiceStartupMode::Automatic);
+        let snapshot = sample_service_pre_apply_snapshot(ServiceStartupMode::Manual);
+        let mut audit = Vec::new();
+        let error = ServiceStartupAdapter::execute_set_startup_mode(
+            &provider,
+            Some(&snapshot),
+            "WSearch",
+            ServiceStartupMode::Disabled,
+            102,
+            &mut audit,
+        )
+        .expect_err("provider state no longer matches rollback snapshot");
+        assert!(matches!(error, ChangeControlError::RollbackValueMismatch { .. }));
+        assert_eq!(provider.mode(), ServiceStartupMode::Automatic);
     }
 
     #[test]

@@ -11,15 +11,18 @@ use tauri::utils::acl::{
     ExecutionContext,
 };
 use winpulse_core::{
+    capabilities::{PlatformServiceControlProvider, PlatformStorageProvider},
     change_control::{
         read_hide_file_extensions_value, read_recent_audit_entries, AuditEvent, AuditEventKind,
         ChangeDiff, ChangePlan, ExecutionReport, JsonlAuditLog, PlannedChange, RollbackEntry,
-        StockRollbackSnapshot, Tier1ActionAdapter, Tier1PreApplySnapshot,
-        TIER1_SHOW_FILE_EXTENSIONS_TARGET,
+        ServicePreApplySnapshot, ServiceStartupAdapter, StockRollbackSnapshot, Tier1ActionAdapter,
+        Tier1PreApplySnapshot, TIER1_SHOW_FILE_EXTENSIONS_TARGET,
     },
     collect_shell_activation_snapshot,
     telemetry::{collect_telemetry, TelemetrySnapshot},
-    InstallProfile, ShellActivationSnapshot, SnapshotContract, SystemSnapshot,
+    InstallProfile, ServiceControlProvider, ServiceInventory, ServiceStartupMode,
+    StorageBreakdown, StorageProvider, ShellActivationSnapshot, SnapshotContract, SystemSnapshot,
+    is_critical_service, is_valid_service_name,
 };
 
 /// Serve the three allow-listed frontend files directly from the executable.
@@ -85,6 +88,117 @@ async fn get_activation_snapshot() -> Result<ShellActivationSnapshot, String> {
     tauri::async_runtime::spawn_blocking(collect_shell_activation_snapshot)
         .await
         .map_err(|error| format!("activation inspection worker failed: {error}"))
+}
+
+/// Query the real Windows Service Control Manager inventory on a blocking worker.
+#[tauri::command]
+async fn list_services_and_startup() -> Result<ServiceInventory, String> {
+    let provider = PlatformServiceControlProvider::default();
+    tauri::async_runtime::spawn_blocking(move || provider.list_services_and_startup())
+        .await
+        .map_err(|error| format!("service inventory worker failed: {error}"))?
+}
+
+/// Perform a bounded, read-only size scan of known temporary and cache folders.
+#[tauri::command]
+async fn scan_storage_breakdown() -> Result<StorageBreakdown, String> {
+    let provider = PlatformStorageProvider::default();
+    tauri::async_runtime::spawn_blocking(move || provider.scan_storage_breakdown())
+        .await
+        .map_err(|error| format!("storage analysis worker failed: {error}"))?
+}
+
+fn capture_service_pre_apply_snapshot(
+    provider: &impl ServiceControlProvider,
+    service_name: &str,
+) -> Result<(ServicePreApplySnapshot, u64), String> {
+    if !is_valid_service_name(service_name) {
+        return Err("service name contains unsupported characters".to_owned());
+    }
+    if is_critical_service(service_name) {
+        return Err(format!("Tier 3 protected service is blocked: {service_name}"));
+    }
+
+    let telemetry = collect_telemetry()
+        .map_err(|error| format!("could not capture pre-change system telemetry: {error}"))?;
+    let system = SystemSnapshot {
+        contract: SnapshotContract::default(),
+        profile: InstallProfile::Stock,
+        telemetry,
+    };
+    let shell_activation = collect_shell_activation_snapshot();
+    if !shell_activation.is_windows {
+        return Err("service startup changes are supported only on Windows".to_owned());
+    }
+
+    let before = provider
+        .get_startup_mode(service_name)
+        .map_err(|error| format!("could not capture {service_name} startup mode: {error}"))?;
+    let rollback_timestamp = unix_time_ms()
+        .max(system.contract.captured_at_unix_ms.saturating_add(1))
+        .max(shell_activation.captured_at_unix_ms.saturating_add(1));
+    let rollback = StockRollbackSnapshot {
+        profile: InstallProfile::Stock,
+        captured_at_unix_ms: rollback_timestamp,
+        entries: vec![RollbackEntry {
+            target: winpulse_core::capabilities::service_startup_target(service_name),
+            value: Some(before.as_str().to_owned()),
+        }],
+    };
+    let created_at_unix_ms = unix_time_ms().max(rollback_timestamp.saturating_add(1));
+
+    Ok((
+        ServicePreApplySnapshot {
+            system,
+            shell_activation,
+            rollback,
+        },
+        created_at_unix_ms,
+    ))
+}
+
+/// Change only the selected Win32 service startup type. The live value is
+/// rechecked against a fresh Stock snapshot; audit failure invokes compensation.
+#[tauri::command]
+async fn set_service_startup_mode(
+    app: tauri::AppHandle<tauri::Wry>,
+    service_name: String,
+    startup_mode: ServiceStartupMode,
+) -> Result<Tier1ActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !is_valid_service_name(&service_name) {
+            return Err("service name contains unsupported characters".to_owned());
+        }
+        if is_critical_service(&service_name) {
+            return Err(format!("Tier 3 protected service is blocked: {service_name}"));
+        }
+
+        let provider = PlatformServiceControlProvider::default();
+        let audit_path = change_audit_path(&app)?;
+        let _existing_audit = recent_tier1_audit(&audit_path)?;
+        let (snapshot, created_at_unix_ms) =
+            capture_service_pre_apply_snapshot(&provider, &service_name)?;
+        let mut audit = open_change_audit(&audit_path)?;
+        let report = ServiceStartupAdapter::execute_set_startup_mode(
+            &provider,
+            Some(&snapshot),
+            &service_name,
+            startup_mode,
+            created_at_unix_ms,
+            &mut audit,
+        )
+        .map_err(|error| format!("service startup change failed: {error}"))?;
+        drop(audit);
+
+        let recent_audit = recent_tier1_audit(&audit_path)?;
+        Ok(Tier1ActionResult {
+            action: "service_startup_updated".to_owned(),
+            report,
+            recent_audit,
+        })
+    })
+    .await
+    .map_err(|error| format!("service startup worker failed: {error}"))?
 }
 
 /// Read-only response containing a validated dry-run diff and recent audit data.
@@ -406,12 +520,15 @@ fn build_context() -> tauri::Context<tauri::Wry> {
     )
     .expect("the embedded WinPulse Tauri configuration must be valid");
 
-    // Register only read-only telemetry, activation and change-preview commands
-    // for the local main window. No shell, process or registry-write API is added.
+    // Register only the local-window commands explicitly used by the shell.
+    // Privileged service changes still pass the guarded Stock rollback adapter.
     let mut resolved = Resolved::default();
     for command in [
         "get_telemetry",
         "get_activation_snapshot",
+        "list_services_and_startup",
+        "set_service_startup_mode",
+        "scan_storage_breakdown",
         "get_change_control_snapshot",
         "preview_tier1_action",
         "apply_tier1_action",
@@ -454,6 +571,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_telemetry,
             get_activation_snapshot,
+            list_services_and_startup,
+            set_service_startup_mode,
+            scan_storage_breakdown,
             get_change_control_snapshot,
             preview_tier1_action,
             apply_tier1_action,
