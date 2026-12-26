@@ -317,9 +317,14 @@ const renderTier1ActionControls = function () {
       (state.tier1ActionBusy ? ' disabled' : '') + '>Cancel</button></div></div>'
     : "";
 
+  const journalRecoveryNote = state.tier1ActionError &&
+      /(invalid JSONL audit record|unterminated trailing record|audit JSONL journal)/i.test(state.tier1ActionError)
+    ? '<p>The journal may be incomplete. Close WinPulse, preserve a copy of <code>audit/change-control.jsonl</code> outside the audit folder, restore a known-good backup, then reopen and verify HideFileExt before retrying.</p>'
+    : "";
+
   const error = state.tier1ActionError
     ? '<div class="change-alert change-alert-error" role="alert"><strong>Tier 1 action failed.</strong><p>' +
-      escapeHtml(state.tier1ActionError) + '</p></div>'
+      escapeHtml(state.tier1ActionError) + '</p>' + journalRecoveryNote + '</div>'
     : "";
   const message = state.tier1ActionMessage
     ? '<div class="info-banner" role="status"><span class="info-icon">✓</span><p>' +
