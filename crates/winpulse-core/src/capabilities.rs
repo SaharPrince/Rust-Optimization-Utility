@@ -854,11 +854,11 @@ mod tests {
             PlatformServiceControlProvider, PlatformStorageProvider, ServiceControlProvider,
             StorageProvider,
         };
-        assert!(PlatformServiceControlProvider::default()
+        assert!(PlatformServiceControlProvider
             .list_services_and_startup()
             .expect_err("SCM is Windows-only")
             .contains("only on Windows"));
-        assert!(PlatformStorageProvider::default()
+        assert!(PlatformStorageProvider
             .scan_storage_breakdown()
             .expect_err("Windows cache locations are Windows-only")
             .contains("only on Windows"));
