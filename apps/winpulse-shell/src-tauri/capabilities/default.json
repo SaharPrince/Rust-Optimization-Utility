@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "WinPulse main window: no plugin or operating-system privileges; only the app's two read-only IPC commands are registered.",
+  "windows": ["main"],
+  "permissions": []
+}

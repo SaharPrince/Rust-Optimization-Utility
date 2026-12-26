@@ -1,0 +1,14 @@
+[package]
+name = "winpulse-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "winpulse-shell"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+tauri.workspace = true
+winpulse-core = { path = "../../../crates/winpulse-core" }

@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#10151d">
+  <title>WinPulse</title>
+  <link rel="stylesheet" href="/src/styles/tokens.css">
+  <script type="module" src="/src/main.js"></script>
+</head>
+<body>
+  <div class="shell" id="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#" aria-label="WinPulse home" data-page-link="dashboard">
+        <span class="brand-mark">W</span>
+        <span class="brand-copy">
+          <strong>WinPulse</strong>
+          <small>Windows, in balance</small>
+        </span>
+      </a>
+
+      <div class="nav-caption">WORKSPACE</div>
+      <nav class="nav-list" id="navigation" aria-label="Main navigation">
+        <button class="nav-item active" data-page="dashboard" aria-current="page">
+          <span class="nav-icon">▦</span><span>Dashboard</span><span class="nav-arrow">›</span>
+        </button>
+        <button class="nav-item" data-page="tweaks">
+          <span class="nav-icon">◈</span><span>Tweaks &amp; Rollback</span><span class="nav-arrow">›</span>
+        </button>
+        <button class="nav-item" data-page="startup">
+          <span class="nav-icon">◉</span><span>Startup &amp; Services</span><span class="nav-arrow">›</span>
+        </button>
+        <button class="nav-item" data-page="cleanup">
+          <span class="nav-icon">▤</span><span>Disk Cleanup</span><span class="nav-arrow">›</span>
+        </button>
+        <button class="nav-item" data-page="memory">
+          <span class="nav-icon">◒</span><span>Memory</span><span class="nav-arrow">›</span>
+        </button>
+        <button class="nav-item" data-page="debloater">
+          <span class="nav-icon">⬡</span><span>Debloater / Winget</span><span class="nav-arrow">›</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-spacer"></div>
+      <section class="profile-card">
+        <div class="profile-top"><span class="profile-dot"></span><span>Active profile</span></div>
+        <strong>Stock</strong>
+        <p>Windows defaults remain untouched.</p>
+      </section>
+      <div class="sidebar-foot">
+        <span class="status-led" id="sidebar-status-led"></span>
+        <span id="sidebar-status">Connecting to system</span>
+      </div>
+    </aside>
+
+    <section class="workspace">
+      <header class="topbar">
+        <div class="topbar-context">
+          <span class="breadcrumb">WINPULSE <span>/</span> SYSTEM TOOLS</span>
+          <span class="live-indicator"><i></i> LIVE TELEMETRY</span>
+        </div>
+        <div class="appearance-controls" aria-label="Appearance controls">
+          <label class="control-group">
+            <span>Theme</span>
+            <select id="theme-select" aria-label="Theme">
+              <option value="dark">Dark</option>
+              <option value="nordic">Nordic light</option>
+            </select>
+          </label>
+          <label class="control-group accent-control">
+            <span>Accent</span>
+            <select id="accent-select" aria-label="Accent color">
+              <option value="mint">Mint</option>
+              <option value="blue">Blue</option>
+              <option value="violet">Violet</option>
+              <option value="amber">Amber</option>
+            </select>
+          </label>
+          <label class="density-control" title="Compact density">
+            <input type="checkbox" id="density-toggle">
+            <span class="density-switch"></span>
+            <span>Compact</span>
+          </label>
+        </div>
+      </header>
+
+      <main class="main-area" id="main-area">
+        <section class="page-heading">
+          <div>
+            <div class="eyebrow" id="page-eyebrow">SYSTEM OVERVIEW</div>
+            <h1 id="page-title">Dashboard</h1>
+            <p id="page-description">A live view of the essentials. No changes are applied automatically.</p>
+          </div>
+          <button class="button button-secondary" id="refresh-now" type="button">
+            <span class="button-symbol">↻</span> Refresh
+          </button>
+        </section>
+        <section id="page-body" aria-live="polite"></section>
+      </main>
+
+      <footer class="statusbar">
+        <div class="status-left"><span class="status-led" id="footer-status-led"></span><span id="footer-status">Connecting to WinPulse core…</span></div>
+        <div class="status-right"><span>PROFILE <strong>STOCK</strong></span><span class="status-separator"></span><span>WINPULSE <strong>0.1.0</strong></span></div>
+      </footer>
+    </section>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
