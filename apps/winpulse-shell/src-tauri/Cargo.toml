@@ -9,6 +9,7 @@ name = "winpulse-shell"
 path = "src/main.rs"
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
 winpulse-core = { path = "../../../crates/winpulse-core" }

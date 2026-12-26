@@ -10,9 +10,17 @@ const state = {
   preferences: {
     theme: "dark",
     accent: "mint",
-    density: "comfortable"
-  }
+    density: "comfortable",
+    customAccent: "#83d7bc",
+    radius: 16
+  },
+  commandSelection: 0,
+  commandResults: []
 };
+
+const POLL_INTERVALS = { telemetry: 4000, activation: 30000 };
+let telemetryTimer = null;
+let activationTimer = null;
 
 const pageMeta = {
   dashboard: {
@@ -116,7 +124,7 @@ const diskPercentFree = function () {
 const metricCard = function (label, value, unit, symbol, foot, key, fill) {
   const progress = fill === undefined ? "" :
     '<div class="progress-track"><span class="progress-fill" data-progress="' + key + '" style="width:' + percent(fill) + '%"></span></div>';
-  return '<article class="card">' +
+  return '<article class="card metric-card metric-' + key + '">' +
     '<div class="card-header"><span class="card-label">' + label + '</span><span class="card-symbol">' + symbol + '</span></div>' +
     '<div class="metric-value"><strong data-value="' + key + '">' + value + '</strong><span>' + unit + '</span></div>' +
     '<div class="metric-foot">' + foot + '</div>' + progress +
@@ -159,7 +167,9 @@ const renderDashboard = function () {
         '</div>' +
       '</section>' +
     '</div>' +
-    (state.telemetryError ? infoBanner("<strong>Telemetry unavailable.</strong> " + escapeHtml(state.telemetryError)) : infoBanner("<strong>Read-only by design.</strong> This shell gathers telemetry and inspects activation state; it does not modify Windows settings or registry values."));
+    (state.telemetryError
+      ? '<div class="info-banner telemetry-error"><span class="info-icon">!</span><p><strong>Telemetry unavailable.</strong> ' + escapeHtml(state.telemetryError) + '</p><button class="button button-secondary" id="telemetry-retry" type="button">Retry</button></div>'
+      : infoBanner("<strong>Read-only by design.</strong> This shell gathers telemetry and inspects activation state; it does not modify Windows settings or registry values."));
 };
 
 const renderTweaks = function () {
@@ -205,6 +215,7 @@ const renderActivationValues = function () {
     '<div class="key-value"><span>Winlogon Shell</span><code>' + escapeHtml(activation.winlogonShell || "Unavailable") + '</code></div>' +
     '<div class="key-value"><span>Winlogon Userinit</span><code>' + escapeHtml(activation.winlogonUserinit || "Unavailable") + '</code></div>' +
     '<div class="key-value"><span>IFEO entries reported</span><code>' + subkeys.length + '</code></div>' +
+    '<div class="key-value"><span>Snapshot captured</span><code>' + new Date(activation.capturedAtUnixMs).toLocaleTimeString() + '</code></div>' +
     '</div><h3 class="section-title" style="margin-top:20px">IFEO child keys</h3>' + ifeoContent;
 };
 
@@ -327,7 +338,6 @@ const renderPage = function () {
 
   document.getElementById("page-body").innerHTML = body;
   bindPageControls();
-  if (state.page === "startup" && !state.activation) refreshActivation();
 };
 
 const updateLiveValues = function () {
@@ -367,51 +377,79 @@ const updateLiveValues = function () {
   }
 };
 
+function scheduleTelemetryPoll() {
+  window.clearTimeout(telemetryTimer);
+  telemetryTimer = window.setTimeout(refreshTelemetry, POLL_INTERVALS.telemetry);
+}
+
+function scheduleActivationPoll() {
+  window.clearTimeout(activationTimer);
+  if (state.page !== "startup") return;
+  activationTimer = window.setTimeout(refreshActivation, POLL_INTERVALS.activation);
+}
+
+function stopActivationPolling() {
+  window.clearTimeout(activationTimer);
+  activationTimer = null;
+}
+
 async function refreshTelemetry() {
-  if (state.telemetryPollActive) return;
+  if (state.telemetryPollActive) {
+    scheduleTelemetryPoll();
+    return;
+  }
   state.telemetryPollActive = true;
 
   try {
     const hadTelemetry = state.telemetry !== null;
+    const hadError = state.telemetryError !== null;
     state.telemetry = await invoke("get_telemetry");
     state.telemetryError = null;
     state.bridgeReady = true;
     setConnectionStatus("System telemetry connected", "");
 
-    if (!hadTelemetry && state.page === "dashboard") {
-      renderPage();
-    } else {
-      updateLiveValues();
-    }
+    if (state.page === "dashboard" && (!hadTelemetry || hadError)) renderPage();
+    else updateLiveValues();
   } catch (error) {
+    const previousError = state.telemetryError;
     state.telemetryError = error instanceof Error ? error.message : String(error);
     state.bridgeReady = false;
     setConnectionStatus("Telemetry unavailable", "offline");
-    if (!state.telemetry) renderPage();
+    if (state.page === "dashboard" && previousError !== state.telemetryError) renderPage();
   } finally {
     state.telemetryPollActive = false;
+    scheduleTelemetryPoll();
   }
 }
 
 async function refreshActivation() {
-  if (state.activationPollActive) return;
+  if (state.page !== "startup") return;
+  if (state.activationPollActive) {
+    scheduleActivationPoll();
+    return;
+  }
   state.activationPollActive = true;
 
   try {
     state.activation = await invoke("get_activation_snapshot");
     state.activationError = null;
+    state.bridgeReady = true;
     if (state.page === "startup") renderPage();
   } catch (error) {
     state.activationError = error instanceof Error ? error.message : String(error);
     if (state.page === "startup") renderPage();
   } finally {
     state.activationPollActive = false;
+    scheduleActivationPoll();
   }
 }
 
 function bindPageControls() {
   const refreshActivationButton = document.getElementById("activation-refresh");
   if (refreshActivationButton) refreshActivationButton.addEventListener("click", refreshActivation);
+
+  const telemetryRetryButton = document.getElementById("telemetry-retry");
+  if (telemetryRetryButton) telemetryRetryButton.addEventListener("click", refreshTelemetry);
 
   const listButton = document.getElementById("winget-list");
   const uninstallButton = document.getElementById("winget-uninstall");
@@ -464,27 +502,65 @@ function changePage(page) {
   });
   renderPage();
   if (page === "startup") refreshActivation();
+  else stopActivationPolling();
+}
+
+function normalizePreferences(candidate) {
+  const value = candidate && typeof candidate === "object" ? candidate : {};
+  const radius = Number(value.radius);
+  return {
+    theme: value.theme === "nordic" ? "nordic" : "dark",
+    accent: ["mint", "blue", "violet", "amber", "custom"].includes(value.accent) ? value.accent : "mint",
+    density: value.density === "compact" ? "compact" : "comfortable",
+    customAccent: /^#[0-9a-fA-F]{6}$/.test(value.customAccent || "") ? value.customAccent : "#83d7bc",
+    radius: Number.isFinite(radius) ? Math.max(8, Math.min(28, Math.round(radius))) : 16
+  };
 }
 
 function loadPreferences() {
   try {
-    const stored = JSON.parse(localStorage.getItem("winpulse.preferences") || "{}");
-    state.preferences.theme = stored.theme === "nordic" ? "nordic" : "dark";
-    state.preferences.accent = ["mint", "blue", "violet", "amber"].includes(stored.accent) ? stored.accent : "mint";
-    state.preferences.density = stored.density === "compact" ? "compact" : "comfortable";
+    state.preferences = normalizePreferences(JSON.parse(localStorage.getItem("winpulse.preferences") || "{}"));
   } catch (_) {
-    state.preferences = { theme: "dark", accent: "mint", density: "comfortable" };
+    state.preferences = normalizePreferences({});
   }
 }
 
+function accentTextColor(hex) {
+  const value = hex.replace("#", "");
+  const channels = [0, 2, 4].map(function (offset) {
+    const channel = parseInt(value.slice(offset, offset + 2), 16) / 255;
+    return channel <= 0.04045 ? channel / 12.92 : Math.pow((channel + 0.055) / 1.055, 2.4);
+  });
+  const luminance = (0.2126 * channels[0]) + (0.7152 * channels[1]) + (0.0722 * channels[2]);
+  return luminance > 0.48 ? "#14202a" : "#ffffff";
+}
+
 function applyPreferences() {
+  state.preferences = normalizePreferences(state.preferences);
   const root = document.documentElement;
   root.dataset.theme = state.preferences.theme;
   root.dataset.accent = state.preferences.accent;
-  root.dataset.density = state.preferences.density === "compact" ? "compact" : "comfortable";
+  root.dataset.density = state.preferences.density;
+  root.style.setProperty("--radius-custom", state.preferences.radius + "px");
+
+  if (state.preferences.accent === "custom") {
+    const custom = state.preferences.customAccent;
+    root.style.setProperty("--accent", custom);
+    root.style.setProperty("--accent-strong", "color-mix(in srgb, " + custom + " 82%, white)");
+    root.style.setProperty("--accent-soft", "color-mix(in srgb, " + custom + " 15%, transparent)");
+    root.style.setProperty("--accent-contrast", accentTextColor(custom));
+  } else {
+    ["--accent", "--accent-strong", "--accent-soft", "--accent-contrast"].forEach(function (token) {
+      root.style.removeProperty(token);
+    });
+  }
 
   document.getElementById("theme-select").value = state.preferences.theme;
   document.getElementById("accent-select").value = state.preferences.accent;
+  document.getElementById("custom-accent").value = state.preferences.customAccent;
+  document.getElementById("custom-accent").disabled = state.preferences.accent !== "custom";
+  document.getElementById("radius-range").value = String(state.preferences.radius);
+  document.getElementById("radius-value").textContent = state.preferences.radius + "px";
   document.getElementById("density-toggle").checked = state.preferences.density === "compact";
 
   try {
@@ -492,6 +568,134 @@ function applyPreferences() {
   } catch (_) {
     // The shell remains functional when browser storage is unavailable.
   }
+}
+
+function exportTheme() {
+  const payload = {
+    schemaVersion: 1,
+    product: "WinPulse",
+    preferences: state.preferences
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = "winpulse-theme.json";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  showToast("Theme exported as JSON.");
+}
+
+async function importThemeFile(file) {
+  if (!file) return;
+  try {
+    const payload = JSON.parse(await file.text());
+    if (!payload || payload.schemaVersion !== 1 || !payload.preferences) {
+      throw new Error("Unsupported theme file. Expected WinPulse theme schema version 1.");
+    }
+    state.preferences = normalizePreferences(payload.preferences);
+    applyPreferences();
+    showToast("Theme imported successfully.");
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : "Could not import theme JSON.");
+  }
+}
+
+function getCommandItems() {
+  return [
+    { label: "Open Dashboard", detail: "Tab · System overview", keywords: "home overview", run: function () { changePage("dashboard"); } },
+    { label: "Open Tweaks & Rollback", detail: "Tab · Safety and recovery", keywords: "changes restore backup", run: function () { changePage("tweaks"); } },
+    { label: "Open Startup & Services", detail: "Tab · Shell activation inspection", keywords: "winlogon ifeo startup services", run: function () { changePage("startup"); } },
+    { label: "Open Disk Cleanup", detail: "Tab · Storage overview", keywords: "disk storage cleanup", run: function () { changePage("cleanup"); } },
+    { label: "Open Memory", detail: "Tab · Physical RAM telemetry", keywords: "ram usage memory", run: function () { changePage("memory"); } },
+    { label: "Open Debloater / Winget", detail: "Tab · Package command builder", keywords: "apps packages uninstall", run: function () { changePage("debloater"); } },
+    { label: "Refresh system telemetry", detail: "Action · Read-only CPU, RAM and disk scan", keywords: "reload scan cpu ram", run: function () { refreshTelemetry(); } },
+    { label: "Inspect shell activation", detail: "Action · Read-only Winlogon and IFEO scan", keywords: "registry winlogon ifeo", run: function () { changePage("startup"); } },
+    { label: "Export appearance JSON", detail: "Action · Save theme and layout settings", keywords: "theme backup export", run: exportTheme },
+    { label: "Import appearance JSON", detail: "Action · Load a WinPulse theme file", keywords: "theme restore import", run: function () { document.getElementById("theme-import-file").click(); } }
+  ];
+}
+
+function renderCommandResults() {
+  const query = document.getElementById("command-search").value.trim().toLowerCase();
+  state.commandResults = getCommandItems().filter(function (item) {
+    return (item.label + " " + item.detail + " " + item.keywords).toLowerCase().includes(query);
+  });
+  state.commandSelection = Math.min(state.commandSelection, Math.max(0, state.commandResults.length - 1));
+  const results = document.getElementById("command-results");
+  if (!state.commandResults.length) {
+    results.innerHTML = '<div class="command-empty">No matching tabs or actions.</div>';
+    return;
+  }
+  results.innerHTML = state.commandResults.map(function (item, index) {
+    return '<button class="command-result' + (index === state.commandSelection ? ' selected' : '') + '" type="button" role="option" aria-selected="' + (index === state.commandSelection) + '" data-command-index="' + index + '"><span>' + escapeHtml(item.label) + '</span><small>' + escapeHtml(item.detail) + '</small></button>';
+  }).join("");
+}
+
+function openCommandPalette() {
+  const overlay = document.getElementById("command-overlay");
+  overlay.hidden = false;
+  document.getElementById("command-search").value = "";
+  state.commandSelection = 0;
+  renderCommandResults();
+  document.getElementById("command-search").focus();
+}
+
+function closeCommandPalette() {
+  document.getElementById("command-overlay").hidden = true;
+  document.getElementById("command-open").focus();
+}
+
+function runSelectedCommand() {
+  const item = state.commandResults[state.commandSelection];
+  if (!item) return;
+  closeCommandPalette();
+  item.run();
+}
+
+function bindCommandPalette() {
+  const overlay = document.getElementById("command-overlay");
+  const search = document.getElementById("command-search");
+  document.getElementById("command-open").addEventListener("click", openCommandPalette);
+  document.getElementById("command-results").addEventListener("click", function (event) {
+    const button = event.target.closest("[data-command-index]");
+    if (!button) return;
+    state.commandSelection = Number(button.dataset.commandIndex);
+    runSelectedCommand();
+  });
+  search.addEventListener("input", function () {
+    state.commandSelection = 0;
+    renderCommandResults();
+  });
+  overlay.addEventListener("click", function (event) {
+    if (event.target === overlay) closeCommandPalette();
+  });
+  document.addEventListener("keydown", function (event) {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      if (overlay.hidden) openCommandPalette();
+      else closeCommandPalette();
+      return;
+    }
+    if (overlay.hidden) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeCommandPalette();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const count = state.commandResults.length;
+      if (count) {
+        const delta = event.key === "ArrowDown" ? 1 : -1;
+        state.commandSelection = (state.commandSelection + delta + count) % count;
+        renderCommandResults();
+      }
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      runSelectedCommand();
+    }
+  });
 }
 
 function bindShellControls() {
@@ -515,15 +719,33 @@ function bindShellControls() {
     state.preferences.accent = event.target.value;
     applyPreferences();
   });
+  document.getElementById("custom-accent").addEventListener("input", function (event) {
+    state.preferences.accent = "custom";
+    state.preferences.customAccent = event.target.value;
+    applyPreferences();
+  });
+  document.getElementById("radius-range").addEventListener("input", function (event) {
+    state.preferences.radius = Number(event.target.value);
+    applyPreferences();
+  });
   document.getElementById("density-toggle").addEventListener("change", function (event) {
     state.preferences.density = event.target.checked ? "compact" : "comfortable";
     applyPreferences();
+  });
+  document.getElementById("theme-export").addEventListener("click", exportTheme);
+  document.getElementById("theme-import").addEventListener("click", function () {
+    document.getElementById("theme-import-file").click();
+  });
+  document.getElementById("theme-import-file").addEventListener("change", function (event) {
+    const file = event.target.files && event.target.files[0];
+    importThemeFile(file);
+    event.target.value = "";
   });
 }
 
 loadPreferences();
 applyPreferences();
 bindShellControls();
+bindCommandPalette();
 renderPage();
 refreshTelemetry();
-window.setInterval(refreshTelemetry, 4000);
