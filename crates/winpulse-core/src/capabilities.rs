@@ -5,7 +5,9 @@
 //! read-only filesystem enumeration. Unsupported platforms fail explicitly.
 
 use serde::{Deserialize, Serialize};
+#[cfg(any(windows, test))]
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type ProviderResult<T> = Result<T, String>;
@@ -44,6 +46,7 @@ pub struct ServiceRecord {
     pub display_name: String,
     pub state: String,
     pub startup_mode: Option<ServiceStartupMode>,
+    pub is_delayed_auto_start: bool,
     pub is_critical: bool,
     pub can_change_startup: bool,
 }
@@ -166,7 +169,9 @@ mod windows_services {
     use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_INSUFFICIENT_BUFFER};
     use windows_sys::Win32::System::Services::{
         ChangeServiceConfigW, CloseServiceHandle, EnumServicesStatusW, OpenSCManagerW,
-        OpenServiceW, QueryServiceConfigW, ENUM_SERVICE_STATUSW, QUERY_SERVICE_CONFIGW,
+        OpenServiceW, QueryServiceConfig2W, QueryServiceConfigW, ENUM_SERVICE_STATUSW,
+        QUERY_SERVICE_CONFIGW, SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+        SERVICE_DELAYED_AUTO_START_INFO,
         SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_AUTO_START,
         SERVICE_CHANGE_CONFIG, SERVICE_CONTINUE_PENDING, SERVICE_DEMAND_START, SERVICE_DISABLED,
         SERVICE_PAUSED, SERVICE_PAUSE_PENDING, SERVICE_QUERY_CONFIG, SERVICE_RUNNING,
@@ -272,10 +277,7 @@ mod windows_services {
             ));
         }
 
-        let config = unsafe {
-            ptr::read(buffer.as_ptr().cast::<QUERY_SERVICE_CONFIGW>())
-        };
-        Ok(config)
+        Ok(unsafe { ptr::read(buffer.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) })
     }
 
     fn startup_mode_from_native(value: u32) -> ProviderResult<ServiceStartupMode> {
@@ -287,6 +289,29 @@ mod windows_services {
                 "service uses an unsupported start type ({other}); boot/system drivers are not editable"
             )),
         }
+    }
+
+    fn is_delayed_auto_start(service: &ScHandle) -> ProviderResult<bool> {
+        let mut delayed = SERVICE_DELAYED_AUTO_START_INFO {
+            fDelayedAutostart: 0,
+        };
+        let mut required = 0u32;
+        let success = unsafe {
+            QueryServiceConfig2W(
+                service.raw(),
+                SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                (&mut delayed as *mut SERVICE_DELAYED_AUTO_START_INFO).cast::<u8>(),
+                size_of::<SERVICE_DELAYED_AUTO_START_INFO>() as u32,
+                &mut required,
+            )
+        };
+        if success == 0 {
+            return Err(format!(
+                "could not inspect delayed-start configuration: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(delayed.fDelayedAutostart != 0)
     }
 
     fn startup_mode_to_native(value: ServiceStartupMode) -> u32 {
@@ -383,10 +408,23 @@ mod windows_services {
                     continue;
                 }
                 let critical = is_critical_service(&name);
-                let startup_mode = open_service(&manager, &name, SERVICE_QUERY_CONFIG)
-                    .and_then(|service| query_config(&service))
-                    .and_then(|config| startup_mode_from_native(config.dwStartType))
-                    .ok();
+                let startup_config = open_service(&manager, &name, SERVICE_QUERY_CONFIG)
+                    .and_then(|service| {
+                        let config = query_config(&service)?;
+                        match startup_mode_from_native(config.dwStartType) {
+                            Ok(ServiceStartupMode::Automatic) => {
+                                match is_delayed_auto_start(&service) {
+                                    Ok(true) => Ok((None, true)),
+                                    Ok(false) => Ok((Some(ServiceStartupMode::Automatic), false)),
+                                    Err(_) => Ok((None, false)),
+                                }
+                            }
+                            Ok(mode) => Ok((Some(mode), false)),
+                            Err(_) => Ok((None, false)),
+                        }
+                    })
+                    .unwrap_or((None, false));
+                let (startup_mode, is_delayed_auto_start) = startup_config;
 
                 services.push(ServiceRecord {
                     name,
@@ -394,6 +432,7 @@ mod windows_services {
                     state,
                     can_change_startup: startup_mode.is_some() && !critical,
                     startup_mode,
+                    is_delayed_auto_start,
                     is_critical: critical,
                 });
             }
@@ -417,7 +456,14 @@ mod windows_services {
             if config.dwServiceType & SERVICE_WIN32 == 0 {
                 return Err("driver services are not exposed to the startup-mode editor".to_owned());
             }
-            startup_mode_from_native(config.dwStartType)
+            let mode = startup_mode_from_native(config.dwStartType)?;
+            if mode == ServiceStartupMode::Automatic && is_delayed_auto_start(&service)? {
+                return Err(
+                    "automatic delayed-start services are read-only until exact delayed-start rollback is supported"
+                        .to_owned(),
+                );
+            }
+            Ok(mode)
         }
 
         fn set_startup_mode(
@@ -438,6 +484,12 @@ mod windows_services {
             let config = query_config(&service)?;
             if config.dwServiceType & SERVICE_WIN32 == 0 {
                 return Err("driver services cannot be changed".to_owned());
+            }
+            if config.dwStartType == SERVICE_AUTO_START && is_delayed_auto_start(&service)? {
+                return Err(
+                    "automatic delayed-start services are read-only to preserve their original startup configuration"
+                        .to_owned(),
+                );
             }
 
             let success = unsafe {
@@ -760,6 +812,7 @@ impl StorageProvider for UnsupportedStorageProvider {
 #[cfg(not(windows))]
 pub type PlatformStorageProvider = UnsupportedStorageProvider;
 
+#[cfg(windows)]
 fn unix_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

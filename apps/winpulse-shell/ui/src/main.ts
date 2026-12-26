@@ -666,7 +666,7 @@ const renderServiceInventory = function () {
     const canChange = service.canChangeStartup === true && service.isCritical !== true &&
       ["automatic", "manual", "disabled"].includes(mode) && !state.serviceActionBusy;
     const statusClass = String(service.state).toLowerCase() === "running" ? "pill success" : "pill";
-    const modeText = mode ? mode.replace("_", " ") : "Unsupported / inaccessible";
+    const modeText = service.isDelayedAutoStart ? "Automatic (Delayed)" : (mode ? mode.replace("_", " ") : "Unsupported / inaccessible");
     const control = canChange
       ? '<select class="service-mode-select" data-service-name="' + escapeHtml(service.name) +
         '" aria-label="Startup mode for ' + escapeHtml(service.displayName) + '">' +
@@ -674,7 +674,7 @@ const renderServiceInventory = function () {
         '<option value="manual"' + (mode === "manual" ? " selected" : "") + '>Manual</option>' +
         '<option value="disabled"' + (mode === "disabled" ? " selected" : "") + '>Disabled</option></select>'
       : '<span class="pill ' + (service.isCritical ? "danger" : "warning") + '">' +
-        (service.isCritical ? "Protected" : mode ? "Read-only" : "Not configurable") + '</span>';
+        (service.isCritical ? "Protected" : service.isDelayedAutoStart ? "Delayed start · Read-only" : mode ? "Read-only" : "Not configurable") + '</span>';
     return '<tr><td><strong>' + escapeHtml(service.displayName || service.name) + '</strong><small class="table-secondary">' +
       escapeHtml(service.name) + '</small></td><td><span class="pill ' + statusClass + '">' +
       escapeHtml(service.state) + '</span></td><td><span class="startup-mode-label">' + escapeHtml(modeText) +
@@ -722,7 +722,7 @@ const renderServiceInventory = function () {
     '<div class="table-wrap"><table class="data-table service-table"><thead><tr>' +
       '<th>Service</th><th>State</th><th>Startup</th><th>Control</th></tr></thead><tbody>' +
       rows + '</tbody></table></div>' +
-    '<p class="section-subtitle service-footnote">Protected Windows services are hard-blocked in core validation. Services without a supported Win32 startup type or readable configuration remain read-only. Changing a startup mode does not stop or start a running service.</p>' +
+    '<p class="section-subtitle service-footnote">Protected Windows services are hard-blocked in core validation. Delayed-start services, drivers, and services without a readable supported Win32 startup type remain read-only. Changing a startup mode does not stop or start a running service.</p>' +
     dialog + '</div>';
 };
 
@@ -989,7 +989,7 @@ async function refreshServices() {
           return !service || typeof service.name !== "string" ||
             typeof service.displayName !== "string" || typeof service.state !== "string" ||
             !(service.startupMode === null || ["automatic", "manual", "disabled"].includes(service.startupMode)) ||
-            typeof service.isCritical !== "boolean" || typeof service.canChangeStartup !== "boolean";
+            typeof service.isDelayedAutoStart !== "boolean" || typeof service.isCritical !== "boolean" || typeof service.canChangeStartup !== "boolean";
         })) {
       throw new Error("The Service Control Manager returned a malformed inventory response.");
     }
