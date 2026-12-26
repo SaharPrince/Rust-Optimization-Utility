@@ -10,7 +10,8 @@ use crate::{is_tier3_blocked, InstallProfile};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -221,6 +222,64 @@ pub fn append_jsonl_event<W: Write>(writer: &mut W, event: &AuditEvent) -> io::R
     serde_json::to_writer(&mut *writer, event).map_err(io::Error::other)?;
     writer.write_all(b"\n")?;
     writer.flush()
+}
+
+/// Maximum amount of the audit log read by the recent-entry query.
+pub const MAX_AUDIT_READ_BYTES: u64 = 1024 * 1024;
+/// Maximum number of recent audit events returned to callers.
+pub const MAX_RECENT_AUDIT_ENTRIES: usize = 100;
+
+/// Read the newest JSONL audit events without loading an unbounded log file.
+///
+/// The reader examines at most the final 1 MiB and returns at most 100 events.
+/// When that byte window starts in the middle of a record, the partial first
+/// line is discarded. Invalid complete records in the inspected window are
+/// reported as InvalidData rather than silently hidden.
+pub fn read_recent_audit_entries(
+    path: impl AsRef<Path>,
+    limit: usize,
+) -> io::Result<Vec<AuditEvent>> {
+    let limit = limit.min(MAX_RECENT_AUDIT_ENTRIES);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    let start = file_len.saturating_sub(MAX_AUDIT_READ_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+
+    let mut bytes = Vec::with_capacity((file_len - start) as usize);
+    file.take(MAX_AUDIT_READ_BYTES).read_to_end(&mut bytes)?;
+    let contents = String::from_utf8_lossy(&bytes);
+
+    let mut lines = contents.lines();
+    if start > 0 {
+        // The leading bytes may be a partial JSON object from the truncated
+        // beginning of the read window. Skip it instead of parsing bad data.
+        let _ = lines.next();
+    }
+
+    let mut recent = VecDeque::with_capacity(limit);
+    for line in lines.filter(|line| !line.trim().is_empty()) {
+        let event = serde_json::from_str::<AuditEvent>(line).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid JSONL audit record: {error}"),
+            )
+        })?;
+
+        if recent.len() == limit {
+            recent.pop_front();
+        }
+        recent.push_back(event);
+    }
+
+    Ok(recent.into_iter().collect())
 }
 
 impl ChangePlan {
@@ -601,6 +660,66 @@ mod tests {
         assert_eq!(decoded[1].kind, AuditEventKind::MutationStarted);
         assert_eq!(decoded[2].kind, AuditEventKind::ChangeApplied);
         assert_eq!(decoded[3].kind, AuditEventKind::Completed);
+    }
+
+    #[test]
+    fn recent_audit_reader_returns_newest_events_with_a_bounded_limit() {
+        use super::{append_jsonl_event, read_recent_audit_entries, AuditEvent};
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "winpulse-audit-{}-{}.jsonl",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        let mut file = fs::File::create(&path).expect("create temporary JSONL file");
+        for index in 0..3 {
+            let event = AuditEvent {
+                schema_version: 1,
+                timestamp_unix_ms: index,
+                plan_id: format!("plan-{index}"),
+                profile: InstallProfile::Stock,
+                kind: super::AuditEventKind::Completed,
+                diff: None,
+                change: None,
+                rollback_entry: None,
+                message: None,
+            };
+            append_jsonl_event(&mut file, &event).expect("append event");
+        }
+        drop(file);
+
+        let recent = read_recent_audit_entries(&path, 2).expect("read recent events");
+        assert_eq!(
+            recent.iter().map(|event| event.plan_id.as_str()).collect::<Vec<_>>(),
+            vec!["plan-1", "plan-2"]
+        );
+        fs::remove_file(path).expect("remove temporary JSONL file");
+    }
+
+    #[test]
+    fn recent_audit_reader_rejects_corrupt_complete_records() {
+        use super::read_recent_audit_entries;
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "winpulse-audit-corrupt-{}-{}.jsonl",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, b"{not-json}\\n").expect("write invalid JSONL");
+        let result = read_recent_audit_entries(&path, 10);
+        fs::remove_file(path).expect("remove temporary JSONL file");
+
+        assert_eq!(
+            result.expect_err("corrupt event must not be hidden").kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
