@@ -356,9 +356,12 @@ impl Tier1ActionAdapter {
             .ok_or_else(|| ChangeControlError::MissingRollbackEntry { target: target.to_owned() })?
             .value
             .clone();
-        if let Some(value) = before.as_deref() {
-            if value != "0" && value != "1" {
-                return Err(ChangeControlError::InvalidTier1SnapshotValue { value: value.to_owned() });
+        match before.as_deref() {
+            None | Some("0" | "1") => {}
+            Some(value) => {
+                return Err(ChangeControlError::InvalidTier1SnapshotValue {
+                    value: value.to_owned(),
+                });
             }
         }
 
@@ -419,8 +422,9 @@ fn rollback_show_file_extensions(entry: &RollbackEntry) -> Result<(), String> {
 fn set_hide_file_extensions(value: Option<&str>) -> Result<(), String> {
     use std::process::Command;
 
-    if let Some(value) = value {
-        if value != "0" && value != "1" {
+    match value {
+        None | Some("0" | "1") => {}
+        Some(value) => {
             return Err(format!("unsupported HideFileExt REG_DWORD value: {value}"));
         }
     }
@@ -749,10 +753,12 @@ mod tests {
     use crate::{InstallProfile, ShellActivationSnapshot, SnapshotContract, SystemSnapshot};
 
     fn sample_tier1_snapshot() -> Tier1PreApplySnapshot {
-        let mut system = SystemSnapshot::default();
-        system.contract = SnapshotContract {
-            schema_version: 1,
-            captured_at_unix_ms: 100,
+        let system = SystemSnapshot {
+            contract: SnapshotContract {
+                schema_version: 1,
+                captured_at_unix_ms: 100,
+            },
+            ..SystemSnapshot::default()
         };
         Tier1PreApplySnapshot {
             system,
