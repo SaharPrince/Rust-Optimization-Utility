@@ -284,6 +284,12 @@ pub fn read_recent_audit_entries(
 
     let mut bytes = Vec::with_capacity((file_len - start) as usize);
     file.take(MAX_AUDIT_READ_BYTES).read_to_end(&mut bytes)?;
+    if !bytes.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "audit JSONL journal has an unterminated trailing record",
+        ));
+    }
     let contents = String::from_utf8_lossy(&bytes);
 
     let mut lines = contents.lines();
@@ -1373,6 +1379,40 @@ mod tests {
 
         assert_eq!(
             result.expect_err("corrupt event must not be hidden").kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn recent_audit_reader_rejects_a_valid_record_without_final_newline() {
+        use super::read_recent_audit_entries;
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "winpulse-audit-unterminated-{}-{}.jsonl",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let event = AuditEvent {
+            schema_version: 1,
+            timestamp_unix_ms: 1,
+            plan_id: "unterminated-record".to_owned(),
+            profile: InstallProfile::Stock,
+            kind: AuditEventKind::Completed,
+            diff: None,
+            change: None,
+            rollback_entry: None,
+            message: None,
+        };
+        let bytes = serde_json::to_vec(&event).expect("serialize valid audit event");
+        fs::write(&path, bytes).expect("write valid JSON without JSONL terminator");
+        let result = read_recent_audit_entries(&path, 10);
+        fs::remove_file(path).expect("remove temporary JSONL file");
+
+        assert_eq!(
+            result.expect_err("an unterminated record must fail closed").kind(),
             std::io::ErrorKind::InvalidData
         );
     }
