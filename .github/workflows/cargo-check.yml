@@ -2,7 +2,7 @@ name: cargo-check
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/phase-3-mutations]
   pull_request:
     branches: [main]
   workflow_dispatch:
