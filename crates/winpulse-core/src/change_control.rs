@@ -140,6 +140,12 @@ pub enum ChangeControlError {
     },
 }
 
+impl From<io::Error> for ChangeControlError {
+    fn from(error: io::Error) -> Self {
+        Self::AuditLog(error)
+    }
+}
+
 impl std::fmt::Display for ChangeControlError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
