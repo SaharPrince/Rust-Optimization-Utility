@@ -1,9 +1,15 @@
 //! Shared WinPulse contracts and read-only Windows activation inspection.
 
+pub mod capabilities;
 pub mod change_control;
 pub mod telemetry;
 
 pub use telemetry::TelemetrySnapshot;
+pub use capabilities::{
+    is_critical_service, is_valid_service_name, PlatformServiceControlProvider,
+    PlatformStorageProvider, ServiceControlProvider, ServiceInventory, ServiceRecord,
+    ServiceStartupMode, StorageBreakdown, StorageProvider,
+};
 
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -68,6 +74,18 @@ pub struct ShellActivationSnapshot {
 /// IFEO and Winlogon are protected system-critical registry targets. Callers
 /// must treat them as Tier 3 blocked regardless of any requested profile.
 pub fn is_tier3_blocked(target: &str) -> bool {
+    let service_target = target.trim().to_ascii_lowercase();
+    if service_target.starts_with("service://") {
+        return service_target
+            .strip_prefix("service://")
+            .and_then(|value| value.strip_suffix("/startup"))
+            .map(|name| {
+                !capabilities::is_valid_service_name(name)
+                    || capabilities::is_critical_service(name)
+            })
+            .unwrap_or(true);
+    }
+
     let normalized = target.replace('/', "\\").to_ascii_lowercase();
 
     normalized.split('\\').any(|segment| {
@@ -189,6 +207,14 @@ mod tests {
             r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
         ));
         assert!(is_tier3_blocked("winlogon"));
+    }
+
+    #[test]
+    fn critical_service_targets_are_tier_three_blocked() {
+        assert!(is_tier3_blocked("service://windefend/startup"));
+        assert!(is_tier3_blocked("service://rpcss/startup"));
+        assert!(is_tier3_blocked("service://invalid/name/startup"));
+        assert!(!is_tier3_blocked("service://wsearch/startup"));
     }
 
     #[test]

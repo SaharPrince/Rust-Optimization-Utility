@@ -65,7 +65,55 @@ run the checks against a browser-only preview.
   rejects the plan and returns an error; no mutation is attempted.
 - Confirm the command does not accept a caller-supplied audit path.
 
-## 4. Theme JSON import/export
+## 4. Physical Tier 1 registry apply / rollback (Windows only)
+
+Run this on a disposable Windows test account, in the same non-elevated user
+session as WinPulse. First record the current HKCU value:
+
+```powershell
+reg.exe query "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /v HideFileExt
+```
+
+Record the exact `REG_DWORD` value (`0x0` or `0x1`); “unable to find the
+specified registry key or value” means the value is absent, not zero.
+
+- In Tweaks & Rollback, select **Preview action** (`preview_tier1_action`).
+  Confirm the returned `beforeValue` matches the recorded HKCU state and
+  `afterValue` is `"0"`. Query HKCU again and confirm preview made no change.
+- Select **Review & apply**, then explicitly **Confirm apply**
+  (`apply_tier1_action`, with `expectedBefore` from the preview). Query HKCU:
+  it must now be `REG_DWORD 0x0`. Confirm the UI reports success and the
+  audit contains the completed plan and saved rollback value.
+- Select **Rollback last action**, then explicitly confirm
+  (`rollback_last_action`). Query HKCU again. It must exactly match the
+  original state: `0x0`, `0x1`, or absent. Confirm the rollback is audited;
+  a second rollback must be rejected as having no eligible unrolled action.
+
+**Partial-journal recovery (fail-closed check):** After a successful apply and
+rollback, close WinPulse. Set `$journalPath` to the resolved WinPulse app-data
+file path and make a backup outside the audit directory before injecting
+damage:
+
+```powershell
+$journalPath = '<resolved WinPulse app-data directory>\audit\change-control.jsonl'
+$backupPath = Join-Path $env:TEMP 'winpulse-change-control.jsonl.backup'
+Copy-Item -LiteralPath $journalPath -Destination $backupPath -Force
+[System.IO.File]::AppendAllText($journalPath, '{"partial":')
+```
+
+Restart WinPulse and attempt a confirmed apply and a rollback. Both must show
+a journal-read error (the unterminated trailing record); neither may change
+the HKCU value. Close WinPulse, restore the untouched backup, and relaunch:
+
+```powershell
+Copy-Item -LiteralPath $backupPath -Destination $journalPath -Force
+```
+
+Confirm preview/apply/rollback work again and verify the final HKCU value
+matches the pre-test value. The journal is intentionally not auto-repaired:
+preserve the damaged file for diagnosis and restore a known-good backup.
+
+## 5. Theme JSON import/export
 
 - Switch between Dark and Nordic and verify the surface/text contrast changes.
 - Choose a preset accent, then choose Custom and set a custom color.
@@ -76,7 +124,7 @@ run the checks against a browser-only preview.
 - Import malformed JSON or an unsupported schema version. Confirm WinPulse
   reports an error and retains the current settings.
 
-## 5. Ctrl+K command palette
+## 6. Ctrl+K command palette
 
 - Press Ctrl+K from each tab and confirm the command palette opens.
 - Search for a tab name and a keyword (for example memory or winlogon).
