@@ -224,7 +224,7 @@ mod windows_services {
 
         let mut length = 0usize;
         unsafe {
-            while *pointer.add(length) != 0 && length < 32_768 {
+            while length < 32_768 && *pointer.add(length) != 0 {
                 length += 1;
             }
             String::from_utf16_lossy(slice::from_raw_parts(pointer, length))
@@ -580,7 +580,7 @@ fn is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 
     #[cfg(not(windows))]
