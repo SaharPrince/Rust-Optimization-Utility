@@ -298,7 +298,7 @@ const renderTweaks = function () {
 };
 
 function isMalformedChangeControlError(message) {
-  return /(invalid JSONL audit record|invalid data|expected value at line|missing field|unknown variant|trailing characters|malformed snapshot response)/i.test(message);
+  return /(invalid JSONL audit record|invalid data|malformed (?:audit|diff|snapshot) entry|expected value at line|missing field|unknown variant|trailing characters|malformed snapshot response)/i.test(message);
 }
 
 function validateImportedChangePlan(candidate) {
@@ -376,10 +376,42 @@ async function refreshChangeControl() {
       plan: state.changeControlPlan,
       recentLimit: 20
     });
-    if (!result || !result.diff || !Array.isArray(result.diff.entries) ||
+    const isRecord = function (value) {
+      return value !== null && typeof value === "object" && !Array.isArray(value);
+    };
+    if (!isRecord(result) || !isRecord(result.diff) ||
+        typeof result.diff.planId !== "string" ||
+        result.diff.profile !== "stock" ||
+        !Number.isSafeInteger(result.diff.generatedAtUnixMs) ||
+        !Array.isArray(result.diff.entries) ||
         !Array.isArray(result.recentAudit)) {
       throw new Error("The change-control command returned a malformed snapshot response.");
     }
+    result.diff.entries.forEach(function (entry, index) {
+      if (!isRecord(entry) || typeof entry.target !== "string" ||
+          !["create", "update", "delete", "unchanged"].includes(entry.operation) ||
+          !(entry.before === null || typeof entry.before === "string") ||
+          !(entry.after === null || typeof entry.after === "string") ||
+          typeof entry.rationale !== "string") {
+        throw new Error("Malformed diff entry at index " + index + ".");
+      }
+    });
+    const auditKinds = [
+      "dry_run_ready", "mutation_started", "change_applied", "mutation_failed",
+      "rollback_started", "rollback_applied", "rollback_failed", "completed"
+    ];
+    result.recentAudit.forEach(function (entry, index) {
+      if (!isRecord(entry) || entry.schemaVersion !== 1 ||
+          !Number.isSafeInteger(entry.timestampUnixMs) ||
+          typeof entry.planId !== "string" || entry.profile !== "stock" ||
+          !auditKinds.includes(entry.kind) ||
+          !(entry.diff == null || isRecord(entry.diff)) ||
+          !(entry.change == null || (isRecord(entry.change) && typeof entry.change.target === "string")) ||
+          !(entry.rollbackEntry == null || (isRecord(entry.rollbackEntry) && typeof entry.rollbackEntry.target === "string")) ||
+          !(entry.message == null || typeof entry.message === "string")) {
+        throw new Error("Malformed audit entry at index " + index + ".");
+      }
+    });
     state.changeControlSnapshot = result;
     state.changeControlError = null;
     state.changeControlMalformedEntry = false;
