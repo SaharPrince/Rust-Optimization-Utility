@@ -1129,8 +1129,11 @@ function bindServiceControls() {
     });
   }
   if (dialog) {
-    dialog.addEventListener("cancel", function () {
-      state.servicePendingChange = null;
+    dialog.addEventListener("close", function () {
+      if (state.servicePendingChange && !state.serviceActionBusy) {
+        state.servicePendingChange = null;
+        if (state.page === "startup") renderPage();
+      }
     });
   }
 }
