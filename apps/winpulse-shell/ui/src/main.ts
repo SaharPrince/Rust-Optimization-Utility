@@ -5,6 +5,8 @@ const state = {
   activation: null,
   activationError: null,
   bridgeReady: false,
+  telemetryPollActive: false,
+  activationPollActive: false,
   preferences: {
     theme: "dark",
     accent: "mint",
@@ -46,11 +48,11 @@ const pageMeta = {
 };
 
 const invoke = async function (command) {
-  const internals = window.__TAURI_INTERNALS__;
-  if (!internals || typeof internals.invoke !== "function") {
-    throw new Error("The WinPulse desktop IPC bridge is unavailable.");
+  const tauriInvoke = window.__TAURI__?.core?.invoke;
+  if (typeof tauriInvoke !== "function") {
+    throw new Error("The Tauri API is unavailable. Check app.withGlobalTauri.");
   }
-  return internals.invoke(command, {});
+  return tauriInvoke(command);
 };
 
 const escapeHtml = function (value) {
@@ -366,21 +368,35 @@ const updateLiveValues = function () {
 };
 
 async function refreshTelemetry() {
+  if (state.telemetryPollActive) return;
+  state.telemetryPollActive = true;
+
   try {
+    const hadTelemetry = state.telemetry !== null;
     state.telemetry = await invoke("get_telemetry");
     state.telemetryError = null;
     state.bridgeReady = true;
     setConnectionStatus("System telemetry connected", "");
-    updateLiveValues();
+
+    if (!hadTelemetry && state.page === "dashboard") {
+      renderPage();
+    } else {
+      updateLiveValues();
+    }
   } catch (error) {
     state.telemetryError = error instanceof Error ? error.message : String(error);
     state.bridgeReady = false;
     setConnectionStatus("Telemetry unavailable", "offline");
     if (!state.telemetry) renderPage();
+  } finally {
+    state.telemetryPollActive = false;
   }
 }
 
 async function refreshActivation() {
+  if (state.activationPollActive) return;
+  state.activationPollActive = true;
+
   try {
     state.activation = await invoke("get_activation_snapshot");
     state.activationError = null;
@@ -388,6 +404,8 @@ async function refreshActivation() {
   } catch (error) {
     state.activationError = error instanceof Error ? error.message : String(error);
     if (state.page === "startup") renderPage();
+  } finally {
+    state.activationPollActive = false;
   }
 }
 

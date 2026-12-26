@@ -135,10 +135,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   color: var(--text-subtle); font-size: 10px; font-weight: 750; letter-spacing: .14em;
 }
 .nav-caption { padding: 0 12px 12px; }
-.nav-list { display: grid; gap: 5px; }
+.nav-list { display: grid; gap: var(--space-1); }
 .nav-item {
-  width: 100%; min-height: 45px; display: flex; align-items: center; gap: 12px;
-  padding: 0 12px; border: 1px solid transparent; border-radius: 11px;
+  width: 100%; min-height: calc(36px + var(--space-2)); display: flex; align-items: center; gap: var(--space-3);
+  padding: 0 var(--space-3); border: 1px solid transparent; border-radius: 11px;
   background: transparent; color: var(--text-muted); text-align: left; cursor: pointer;
   transition: background var(--transition), border-color var(--transition), color var(--transition);
 }
@@ -187,7 +187,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .density-control input:checked + .density-switch { background: var(--accent); }
 .density-control input:checked + .density-switch::after { transform: translateX(13px); background: var(--accent-contrast); }
 
-.main-area { flex: 1; min-height: 0; width: 100%; max-width: 1640px; margin: 0 auto; padding: 31px 34px 45px; overflow: auto; }
+.main-area { flex: 1; min-height: 0; width: 100%; max-width: 1640px; margin: 0 auto; padding: var(--space-7) var(--space-7) calc(var(--space-7) + 9px); overflow: auto; }
 .page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 25px; }
 .eyebrow { margin-bottom: 8px; color: var(--accent); }
 .page-heading h1 { margin: 0; font-size: clamp(25px, 3vw, 34px); font-weight: 760; letter-spacing: -1.1px; }
@@ -205,10 +205,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .button-primary:hover { background: var(--accent-strong); }
 .button-symbol { font-size: 15px; }
 
-.grid { display: grid; gap: 15px; }
+.grid { display: grid; gap: var(--space-3); }
 .metric-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .card {
-  min-width: 0; padding: 18px; border: 1px solid var(--border); border-radius: var(--radius);
+  min-width: 0; padding: var(--space-5); border: 1px solid var(--border); border-radius: var(--radius);
   background: var(--surface); box-shadow: var(--shadow-card);
 }
 .card-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
@@ -223,7 +223,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .metric-foot { color: var(--text-subtle); font-size: 10px; }
 .progress-track { width: 100%; height: 5px; margin-top: 15px; overflow: hidden; border-radius: 6px; background: var(--bg-soft); }
 .progress-fill { display: block; width: 0; height: 100%; border-radius: inherit; background: var(--accent); transition: width 250ms ease; }
-.section-grid { grid-template-columns: minmax(0, 1.5fr) minmax(250px, .9fr); margin-top: 16px; }
+.section-grid { grid-template-columns: minmax(0, 1.5fr) minmax(250px, .9fr); margin-top: var(--space-4); }
 .section-title { margin: 0 0 14px; font-size: 13px; font-weight: 720; letter-spacing: -.2px; }
 .section-subtitle { margin: -7px 0 15px; color: var(--text-subtle); font-size: 10px; line-height: 1.5; }
 .health-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--border); }

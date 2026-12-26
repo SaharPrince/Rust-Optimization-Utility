@@ -26,3 +26,5 @@ jobs:
 
       - name: cargo test -p winpulse-core
         run: cargo test -p winpulse-core
+      - name: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings

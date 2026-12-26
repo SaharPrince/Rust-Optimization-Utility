@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+
+use tauri::utils::assets::{AssetKey, AssetsIter, CspHash};
 use tauri::utils::acl::{
     resolved::{Resolved, ResolvedCommand},
     ExecutionContext,
@@ -8,16 +11,56 @@ use winpulse_core::{
     ShellActivationSnapshot,
 };
 
-const FRONTEND_ASSETS: tauri::utils::assets::EmbeddedAssets =
-    tauri::utils::assets::EmbeddedAssets::new(
-        tauri::utils::assets::phf::phf_map! {
-            "/index.html" => include_bytes!("../../ui/index.html") as &'static [u8],
-            "/src/main.js" => include_bytes!("../../ui/src/main.ts") as &'static [u8],
-            "/src/styles/tokens.css" => include_bytes!("../../ui/src/styles/tokens.css") as &'static [u8],
-        },
-        &[],
-        tauri::utils::assets::phf::phf_map! {},
-    );
+/// Serve the three allow-listed frontend files directly from the executable.
+/// This avoids a PHF dependency while keeping the production UI self-contained.
+struct WinPulseAssets;
+
+impl tauri::Assets<tauri::Wry> for WinPulseAssets {
+    fn get(&self, key: &AssetKey) -> Option<Cow<'_, [u8]>> {
+        match key.as_ref() {
+            "/index.html" => {
+                Some(Cow::Borrowed(include_bytes!("../../ui/index.html") as &'static [u8]))
+            }
+            "/src/main.js" => {
+                Some(Cow::Borrowed(include_bytes!("../../ui/src/main.ts") as &'static [u8]))
+            }
+            "/src/styles/tokens.css" => Some(Cow::Borrowed(
+                include_bytes!("../../ui/src/styles/tokens.css") as &'static [u8],
+            )),
+            _ => None,
+        }
+    }
+
+    fn iter(&self) -> Box<AssetsIter<'_>> {
+        let assets: [(&'static str, &'static [u8]); 3] = [
+            (
+                "/index.html",
+                include_bytes!("../../ui/index.html") as &'static [u8],
+            ),
+            (
+                "/src/main.js",
+                include_bytes!("../../ui/src/main.ts") as &'static [u8],
+            ),
+            (
+                "/src/styles/tokens.css",
+                include_bytes!("../../ui/src/styles/tokens.css") as &'static [u8],
+            ),
+        ];
+
+        Box::new(
+            assets
+                .into_iter()
+                .map(|(path, bytes)| (Cow::Borrowed(path), Cow::Borrowed(bytes))),
+        )
+    }
+
+    fn csp_hashes(
+        &self,
+        _html_path: &AssetKey,
+    ) -> Box<dyn Iterator<Item = CspHash<'_>> + '_> {
+        Box::new(std::iter::empty())
+    }
+}
 
 #[tauri::command]
 async fn get_telemetry() -> Result<TelemetrySnapshot, String> {
@@ -34,15 +77,15 @@ async fn get_activation_snapshot() -> Result<ShellActivationSnapshot, String> {
 }
 
 fn build_context() -> tauri::Context<tauri::Wry> {
-    // The repository scope intentionally excludes tauri.conf.json and build.rs.
-    // Keep the runtime configuration and embedded frontend in this allowed
-    // entry point so the application remains launchable without extra files.
+    // The repository's permitted paths exclude tauri.conf.json and build.rs.
+    // Keep the small runtime configuration here and serve only the embedded UI.
     let config = serde_json::from_str::<tauri::Config>(
         r#"{
             "productName": "WinPulse",
             "version": "0.1.0",
             "identifier": "com.saharprince.winpulse",
             "app": {
+                "withGlobalTauri": true,
                 "windows": [{
                     "label": "main",
                     "title": "WinPulse",
@@ -60,9 +103,8 @@ fn build_context() -> tauri::Context<tauri::Wry> {
     )
     .expect("the embedded WinPulse Tauri configuration must be valid");
 
-    // Whitelist only the two read-only commands for the local main window.
-    // No shell, filesystem, process, registry-write or plugin permissions are
-    // granted to the frontend.
+    // Register only the two read-only application commands for the local
+    // main window. No shell, filesystem, process or registry-write API is added.
     let mut resolved = Resolved::default();
     for command in ["get_telemetry", "get_activation_snapshot"] {
         resolved.allowed_commands.insert(
@@ -87,7 +129,7 @@ fn build_context() -> tauri::Context<tauri::Wry> {
 
     tauri::Context::new(
         config,
-        Box::new(FRONTEND_ASSETS),
+        Box::new(WinPulseAssets),
         None,
         None,
         package_info,

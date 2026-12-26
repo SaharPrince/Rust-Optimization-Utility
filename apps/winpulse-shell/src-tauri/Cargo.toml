@@ -9,7 +9,6 @@ name = "winpulse-shell"
 path = "src/main.rs"
 
 [dependencies]
-phf = { version = "0.14.0", features = ["macros"] }
 serde_json.workspace = true
 tauri.workspace = true
 winpulse-core = { path = "../../../crates/winpulse-core" }
