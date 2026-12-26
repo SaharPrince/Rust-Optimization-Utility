@@ -1217,7 +1217,24 @@ mod tests {
             other => panic!("expected execution error with compensation diagnostics, got {other}"),
         }
         assert!(rollback_called, "a successful mutation must be compensated");
-        assert!(!audit.bytes.ends_with(b"\\n"), "the failed write leaves an incomplete tail");
+        assert!(!audit.bytes.ends_with(b"\n"), "the failed write leaves an incomplete tail");
+
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "winpulse-audit-partial-{}-{}.jsonl",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, &audit.bytes).expect("persist simulated partial journal");
+        let read_result = super::read_recent_audit_entries(&path, 100);
+        std::fs::remove_file(path).expect("remove simulated partial journal");
+        assert_eq!(
+            read_result
+                .expect_err("an incomplete trailing record must fail closed")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
@@ -1350,7 +1367,7 @@ mod tests {
             std::process::id(),
             NEXT_FILE.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::write(&path, b"{not-json}\\n").expect("write invalid JSONL");
+        fs::write(&path, b"{not-json}\n").expect("write invalid complete JSONL record");
         let result = read_recent_audit_entries(&path, 10);
         fs::remove_file(path).expect("remove temporary JSONL file");
 
