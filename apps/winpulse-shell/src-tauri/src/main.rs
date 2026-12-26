@@ -310,6 +310,9 @@ async fn apply_tier1_action(
 ) -> Result<Tier1ActionResult, String> {
     let audit_path = change_audit_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
+        // The append-only journal is the source of the rollback value. Refuse
+        // to mutate if its recent complete records cannot be parsed.
+        let _existing_audit = recent_tier1_audit(&audit_path)?;
         let (snapshot, created_at_unix_ms) = capture_tier1_pre_apply_snapshot()?;
         let plan = Tier1ActionAdapter::build_show_file_extensions_plan(
             Some(&snapshot),
