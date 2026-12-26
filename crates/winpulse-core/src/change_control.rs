@@ -478,17 +478,33 @@ impl Tier1ActionAdapter {
 }
 
 fn apply_show_file_extensions(change: &PlannedChange) -> Result<(), String> {
+    apply_show_file_extensions_with(
+        change,
+        read_hide_file_extensions_value,
+        set_hide_file_extensions,
+    )
+}
+
+fn apply_show_file_extensions_with<ReadCurrent, WriteValue>(
+    change: &PlannedChange,
+    mut read_current: ReadCurrent,
+    mut write_value: WriteValue,
+) -> Result<(), String>
+where
+    ReadCurrent: FnMut() -> Result<Option<String>, String>,
+    WriteValue: FnMut(Option<&str>) -> Result<(), String>,
+{
     if normalize_target(&change.target) != normalize_target(TIER1_SHOW_FILE_EXTENSIONS_TARGET) {
         return Err(format!("unsupported Tier 1 Explorer change: {}", change.target));
     }
     validate_hide_file_extensions_value(change.after.as_deref())
         .map_err(|error| error.to_string())?;
 
-    let current = read_hide_file_extensions_value()?;
+    let current = read_current()?;
     if current != change.before {
         return Err("HideFileExt changed after the pre-apply snapshot; refresh the preview".to_owned());
     }
-    set_hide_file_extensions(change.after.as_deref())
+    write_value(change.after.as_deref())
 }
 
 fn validate_hide_file_extensions_value(value: Option<&str>) -> Result<(), ChangeControlError> {
@@ -900,9 +916,10 @@ fn unix_time_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        execute_with_rollback, AuditEvent, AuditEventKind, ChangeControlError, ChangePlan,
-        DiffOperation, PlannedChange, RollbackEntry, StockRollbackSnapshot, Tier1ActionAdapter,
-        Tier1PreApplySnapshot, TIER1_SHOW_FILE_EXTENSIONS_TARGET,
+        apply_show_file_extensions_with, execute_with_rollback, AuditEvent, AuditEventKind,
+        ChangeControlError, ChangePlan, DiffOperation, PlannedChange, RollbackEntry,
+        StockRollbackSnapshot, Tier1ActionAdapter, Tier1PreApplySnapshot,
+        TIER1_SHOW_FILE_EXTENSIONS_TARGET,
     };
     use crate::{InstallProfile, ShellActivationSnapshot, SnapshotContract, SystemSnapshot};
 
@@ -1047,6 +1064,160 @@ mod tests {
             ),
             Err(ChangeControlError::RollbackValueMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn stale_tier1_registry_value_aborts_before_write() {
+        let change = PlannedChange {
+            target: TIER1_SHOW_FILE_EXTENSIONS_TARGET.to_owned(),
+            before: Some("1".to_owned()),
+            after: Some("0".to_owned()),
+            rationale: "show known file extensions".to_owned(),
+        };
+        let mut write_called = false;
+
+        let error = apply_show_file_extensions_with(
+            &change,
+            || Ok(Some("0".to_owned())),
+            |_| {
+                write_called = true;
+                Ok(())
+            },
+        )
+        .expect_err("a stale live registry value must abort the apply");
+
+        assert!(error.contains("HideFileExt changed after the pre-apply snapshot"));
+        assert!(!write_called, "the registry writer must not run for stale state");
+    }
+
+    #[test]
+    fn tier1_double_rollback_is_idempotently_rejected_after_first_restore() {
+        use std::cell::RefCell;
+
+        let mut rollback_snapshot = sample_tier1_snapshot();
+        rollback_snapshot.rollback.entries[0].value = Some("0".to_owned());
+        let original_change = PlannedChange {
+            target: TIER1_SHOW_FILE_EXTENSIONS_TARGET.to_owned(),
+            before: Some("1".to_owned()),
+            after: Some("0".to_owned()),
+            rationale: "show known file extensions".to_owned(),
+        };
+        let original_rollback = RollbackEntry {
+            target: TIER1_SHOW_FILE_EXTENSIONS_TARGET.to_owned(),
+            value: Some("1".to_owned()),
+        };
+        let rollback_plan = Tier1ActionAdapter::build_rollback_show_file_extensions_plan(
+            Some(&rollback_snapshot),
+            "tier1-show-file-extensions-200",
+            &original_change,
+            &original_rollback,
+            300,
+        )
+        .expect("first rollback plan is eligible");
+
+        let current_value = RefCell::new(Some("0".to_owned()));
+        execute_with_rollback(
+            &rollback_plan,
+            &mut Vec::new(),
+            |change| {
+                apply_show_file_extensions_with(
+                    change,
+                    || Ok(current_value.borrow().clone()),
+                    |value| {
+                        *current_value.borrow_mut() = value.map(str::to_owned);
+                        Ok(())
+                    },
+                )
+            },
+            |_| Ok(()),
+        )
+        .expect("the first rollback restores the saved value");
+
+        assert_eq!(current_value.borrow().as_deref(), Some("1"));
+
+        let already_rolled_back_snapshot = sample_tier1_snapshot();
+        assert!(matches!(
+            Tier1ActionAdapter::build_rollback_show_file_extensions_plan(
+                Some(&already_rolled_back_snapshot),
+                "tier1-show-file-extensions-200",
+                &original_change,
+                &original_rollback,
+                400
+            ),
+            Err(ChangeControlError::RollbackValueMismatch { .. })
+        ));
+        assert_eq!(
+            current_value.borrow().as_deref(),
+            Some("1"),
+            "a duplicate rollback attempt must not change the restored value"
+        );
+    }
+
+    #[test]
+    fn partial_audit_write_surfaces_error_and_attempts_compensation() {
+        use std::io::{self, Write};
+
+        struct PartialAuditWriter {
+            bytes: Vec<u8>,
+            successful_flushes: usize,
+            partial_record_started: bool,
+        }
+
+        impl Write for PartialAuditWriter {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                if self.successful_flushes < 2 {
+                    self.bytes.extend_from_slice(buffer);
+                    return Ok(buffer.len());
+                }
+
+                if !self.partial_record_started {
+                    let partial_len = buffer.len().min(7);
+                    self.bytes.extend_from_slice(&buffer[..partial_len]);
+                    self.partial_record_started = true;
+                    return Ok(partial_len);
+                }
+
+                Err(io::Error::other("simulated partial JSONL write"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.successful_flushes < 2 {
+                    self.successful_flushes += 1;
+                    Ok(())
+                } else {
+                    Err(io::Error::other("simulated JSONL flush failure"))
+                }
+            }
+        }
+
+        let mut audit = PartialAuditWriter {
+            bytes: Vec::new(),
+            successful_flushes: 0,
+            partial_record_started: false,
+        };
+        let mut rollback_called = false;
+        let result = execute_with_rollback(
+            &sample_plan(),
+            &mut audit,
+            |_| Ok(()),
+            |_| {
+                rollback_called = true;
+                Ok(())
+            },
+        );
+
+        match result.expect_err("partial audit persistence must fail the transaction") {
+            ChangeControlError::Execution {
+                cause,
+                rollback_failures,
+            } => {
+                assert!(cause.contains("audit log failed after applying"));
+                assert!(!rollback_failures.is_empty());
+            }
+            other => panic!("expected execution error with compensation diagnostics, got {other}"),
+        }
+        assert!(rollback_called, "a successful mutation must be compensated");
+        assert!(audit.bytes.ends_with(b"\\n") == false, "the failed write leaves an incomplete tail");
     }
 
     #[test]
