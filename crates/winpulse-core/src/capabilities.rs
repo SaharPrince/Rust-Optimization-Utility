@@ -526,7 +526,7 @@ mod windows_services {
 }
 
 #[cfg(windows)]
-pub use windows_services::WindowsServiceControlProvider as PlatformServiceControlProvider;
+pub use self::WindowsServiceControlProvider as PlatformServiceControlProvider;
 
 #[cfg(not(windows))]
 #[derive(Clone, Copy, Debug, Default)]
